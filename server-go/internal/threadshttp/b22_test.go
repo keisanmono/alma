@@ -576,3 +576,190 @@ func TestB22RollbackWaitsForNode(t *testing.T) {
 		t.Fatalf("short = %v, long = %v", short.ops, long.ops)
 	}
 }
+
+func TestB22GetThreadRawParityAndHelpers(t *testing.T) {
+	t.Run("byte-identical HTTP output with canonical, non-canonical, and varied metadata", func(t *testing.T) {
+		db, reg, _ := setupB22(t, nil)
+		// Mix canonical JSON, non-canonical JSON (extra whitespace), >64 keys object,
+		// and empty / non-empty / null metadata.
+		var bigObj strings.Builder
+		bigObj.WriteString(`{"id":"m3","role":"assistant","parts":[{"type":"text","text":"big"}]`)
+		for i := range 70 {
+			bigObj.WriteString(`,"k` + strings.Repeat("a", i%10+1) + string(rune('A'+i/10)) + `":1`)
+		}
+		bigObj.WriteByte('}')
+		nonCanonUser := `{ "id": "m2", "role": "user", "parts": [ { "type": "text", "text": "spaced" } ] }`
+		chronWant := `{"firstUserMessageAt":"` + t0 + `","lastUserMessageAt":"` + t1 + `","coverage":"active-path"}`
+		thread(t, db, "t", "T", `{"activePath":["m1","m2","m3"],"_activePathRebuilt":true,"chronology":`+chronWant+`}`)
+		exec(t, db, `INSERT INTO chat_messages (id, thread_id, parent_id, slot_id, message, metadata, timestamp, created_at, updated_at) VALUES
+			('m1', 't', NULL, 'm1', ?, '{}', ?, ?, ?),
+			('m2', 't', 'm1', 'm2', ?, '{"custom":"keep"}', ?, ?, ?),
+			('m3', 't', 'm2', 'm3', ?, NULL, ?, ?, ?)`,
+			userHello, t0, t0, t0,
+			nonCanonUser, t1, t1, t1,
+			bigObj.String(), t2, t2, t2,
+		)
+
+		// Compare raw path (readGetThreadImagesAt -> GET /api/threads/t) vs parsed path (readThreadWindowAt).
+		var parsedBody []byte
+		if err := readTx(context.Background(), db, func(tx dbtx) error {
+			obj, err := readThreadWindowAt(tx, "t", nil, false)
+			if err != nil {
+				return err
+			}
+			parsedBody = jsonx.Marshal(obj)
+			return nil
+		}); err != nil {
+			t.Fatalf("readThreadWindowAt: %v", err)
+		}
+		rawResp := routetest.Obj(t, reg, "GET", "/api/threads/t", "", 200)
+		rawBody := jsonx.Marshal(rawResp)
+		if string(rawBody) != string(parsedBody) {
+			t.Fatalf("raw vs parsed mismatch:\nraw:    %s\nparsed: %s", rawBody, parsedBody)
+		}
+	})
+
+	t.Run("userParticipation raw matches parsed", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			msg     string
+			want    bool
+			wantErr bool
+		}{
+			{"normal user", `{"id":"u","role":"user","parts":[{"type":"text","text":"hello"}]}`, true, false},
+			{"assistant", `{"id":"a","role":"assistant","parts":[{"type":"text","text":"hi"}]}`, false, false},
+			{"parts before role user", `{"parts":[{"type":"text","text":"hi"}],"role":"user"}`, true, false},
+			{"parts before role assistant with bad parts", `{"parts":"bad","role":"assistant"}`, false, false},
+			{"cron envelope", `{"role":"user","parts":[{"type":"text","text":"[System Event - CronJob \"daily\"] run"}]}`, false, false},
+			{"almost cron envelope", `{"role":"user","parts":[{"type":"text","text":"[System Event - CronJob 'daily'] run"}]}`, true, false},
+			{"non-string text", `{"role":"user","parts":[{"type":"text","text":123}]}`, true, false},
+			{"missing text", `{"role":"user","parts":[{"type":"text"}]}`, true, false},
+			{"null parts", `{"role":"user","parts":null}`, true, false},
+			{"missing parts", `{"role":"user"}`, true, false},
+			{"non-object non-null part skipped", `{"role":"user","parts":[123,{"type":"text","text":"[System Event - CronJob \"x\"]"}]}`, false, false},
+			{"null part element defers", `{"role":"user","parts":[null]}`, false, true},
+			{"non-array parts defers", `{"role":"user","parts":"nope"}`, false, true},
+			{"non-object message defers", `[]`, false, true},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if !jsonx.Canonical(tc.msg) {
+					t.Fatalf("test fixture not canonical: %s", tc.msg)
+				}
+				parsedMsg, err := jsonx.Parse([]byte(tc.msg))
+				if err != nil {
+					t.Fatalf("parse: %v", err)
+				}
+				rawRow := jsonx.NewObject()
+				rawRow.Set("message", jsonx.Raw(tc.msg))
+				parsedRow := jsonx.NewObject()
+				parsedRow.Set("message", parsedMsg)
+
+				gotRaw, errRaw := userParticipation(rawRow)
+				gotParsed, errParsed := userParticipation(parsedRow)
+				if gotRaw != tc.want || (errRaw != nil) != tc.wantErr {
+					t.Fatalf("raw = (%v, %v), want (%v, err=%v)", gotRaw, errRaw, tc.want, tc.wantErr)
+				}
+				if gotRaw != gotParsed || (errRaw != nil) != (errParsed != nil) {
+					t.Fatalf("raw (%v, %v) != parsed (%v, %v)", gotRaw, errRaw, gotParsed, errParsed)
+				}
+			})
+		}
+	})
+
+	t.Run("imageLike raw matches parsed", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			msg     string
+			want    bool
+			wantErr bool
+		}{
+			{"plain text", `{"role":"user","parts":[{"type":"text","text":"hello"}]}`, false, false},
+			{"decoy type file inside text", `{"role":"user","parts":[{"type":"text","text":"{\"type\":\"file\"}"}]}`, false, false},
+			{"decoy output inside text", `{"role":"assistant","parts":[{"type":"text","text":"\"output\":{\"image_base64\":\"abc\"}"}]}`, false, false},
+			{"file part", `{"role":"user","parts":[{"type":"file","mediaType":"image/png","url":"data:x"}]}`, true, false},
+			{"tool output image_base64", `{"role":"assistant","parts":[{"type":"tool-img","output":{"image_base64":"abc"}}]}`, true, false},
+			{"tool output image_cache_file", `{"role":"assistant","parts":[{"type":"tool-img","output":{"image_cache_file":"f.png"}}]}`, true, false},
+			{"tool output null image_base64 still matches Has", `{"role":"assistant","parts":[{"type":"tool-img","output":{"image_base64":null}}]}`, true, false},
+			{"tool output without image keys", `{"role":"assistant","parts":[{"type":"tool-bash","output":{"stdout":"ok"}}]}`, false, false},
+			{"nested image_base64 not top-level of output", `{"role":"assistant","parts":[{"type":"tool-bash","output":{"nested":{"image_base64":"x"}}}]}`, false, false},
+			{"null parts", `{"role":"user","parts":null}`, false, false},
+			{"missing parts", `{"role":"user"}`, false, false},
+			{"non-array parts defers", `{"role":"user","parts":{}}`, false, true},
+			{"null part element defers", `{"role":"user","parts":[{"type":"text","text":"ok"},null]}`, false, true},
+			{"primitive part element defers", `{"role":"user","parts":[42]}`, false, true},
+			{"non-object message defers", `"str"`, false, true},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if !jsonx.Canonical(tc.msg) {
+					t.Fatalf("test fixture not canonical: %s", tc.msg)
+				}
+				parsedMsg, err := jsonx.Parse([]byte(tc.msg))
+				if err != nil {
+					t.Fatalf("parse: %v", err)
+				}
+				gotRaw, errRaw := imageLike(jsonx.Raw(tc.msg))
+				gotParsed, errParsed := imageLike(parsedMsg)
+				if gotRaw != tc.want || (errRaw != nil) != tc.wantErr {
+					t.Fatalf("raw = (%v, %v), want (%v, err=%v)", gotRaw, errRaw, tc.want, tc.wantErr)
+				}
+				if gotRaw != gotParsed || (errRaw != nil) != (errParsed != nil) {
+					t.Fatalf("raw (%v, %v) != parsed (%v, %v)", gotRaw, errRaw, gotParsed, errParsed)
+				}
+			})
+		}
+	})
+
+	t.Run("readGetThreadImagesAt materializes raw message before images callback", func(t *testing.T) {
+		db, _, _ := setupB22(t, nil)
+		imgMsg := `{"id":"u","role":"user","parts":[{"type":"file","mediaType":"image/png","url":"http://example/img.png"}]}`
+		thread(t, db, "t", "T", `{"activePath":["u"],"_activePathRebuilt":true,"chronology":`+chron0+`}`)
+		row(t, db, "u", "t", "", t0, imgMsg)
+
+		called := false
+		var out *jsonx.Object
+		err := readTx(context.Background(), db, func(tx dbtx) error {
+			var rerr error
+			out, rerr = readGetThreadImagesAt(tx, "t", false, func(_ dbtx, r *jsonx.Object) string {
+				called = true
+				msgObj, ok := r.Val("message").(*jsonx.Object)
+				if !ok {
+					t.Errorf("expected materialized *jsonx.Object, got %T", r.Val("message"))
+					return "not materialized"
+				}
+				msgObj.Set("rewritten", true)
+				return ""
+			}, nil, false)
+			return rerr
+		})
+		if err != nil {
+			t.Fatalf("readGetThreadImagesAt: %v", err)
+		}
+		if !called {
+			t.Fatal("images callback was not called")
+		}
+		if !strings.Contains(string(jsonx.Marshal(out)), `"rewritten":true`) {
+			t.Fatalf("expected mutated message in output: %s", jsonx.Marshal(out))
+		}
+	})
+
+	t.Run("spreadBase handles jsonx.Raw", func(t *testing.T) {
+		if o, ok := spreadBase(jsonx.Raw(`{}`)); !ok || len(o.Keys()) != 0 {
+			t.Fatalf("spreadBase({}) = %v, %v", o, ok)
+		}
+		if o, ok := spreadBase(jsonx.Raw(`{"a":1}`)); !ok || o.Val("a") != float64(1) {
+			t.Fatalf("spreadBase({a:1}) = %v, %v", o, ok)
+		}
+		for _, okRaw := range []string{`true`, `false`, `0`, `42`, `null`, `""`} {
+			if o, ok := spreadBase(jsonx.Raw(okRaw)); !ok || len(o.Keys()) != 0 {
+				t.Fatalf("spreadBase(%s) = %v, %v", okRaw, o, ok)
+			}
+		}
+		for _, badRaw := range []string{`"abc"`, `[1,2]`} {
+			if _, ok := spreadBase(jsonx.Raw(badRaw)); ok {
+				t.Fatalf("spreadBase(%s) = ok, want false", badRaw)
+			}
+		}
+	})
+}

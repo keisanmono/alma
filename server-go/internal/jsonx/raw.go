@@ -365,13 +365,123 @@ func RawField(r Raw, k string) (any, bool) {
 	}
 }
 
+// RawForEachObject calls fn for each top-level key/value pair of the canonical
+// JSON object r, passing the quoted key (e.g. `"role"`) and raw value slice.
+// Iteration stops early when fn returns false. It returns false when r is not
+// a canonical JSON object.
+func RawForEachObject(r Raw, fn func(quotedKey string, val Raw) bool) bool {
+	s := string(r)
+	if len(s) < 2 || s[0] != '{' {
+		return false
+	}
+	if s[1] == '}' {
+		return len(s) == 2
+	}
+	c := canon{s: s, i: 1}
+	for {
+		if c.i >= len(s) || s[c.i] != '"' {
+			return false
+		}
+		ks := c.i
+		if !c.skipStr() {
+			return false
+		}
+		key := s[ks:c.i]
+		if c.i >= len(s) || s[c.i] != ':' {
+			return false
+		}
+		c.i++
+		vs := c.i
+		if !c.skip() {
+			return false
+		}
+		if !fn(key, Raw(s[vs:c.i])) {
+			return true
+		}
+		if c.i >= len(s) {
+			return false
+		}
+		if s[c.i] == '}' {
+			return c.i+1 == len(s)
+		}
+		if s[c.i] != ',' {
+			return false
+		}
+		c.i++
+	}
+}
+
+// RawForEachArray calls fn for each element of the canonical JSON array r.
+// Iteration stops early when fn returns false. It returns false when r is not
+// a canonical JSON array.
+func RawForEachArray(r Raw, fn func(elem Raw) bool) bool {
+	s := string(r)
+	if len(s) < 2 || s[0] != '[' {
+		return false
+	}
+	if s[1] == ']' {
+		return len(s) == 2
+	}
+	c := canon{s: s, i: 1}
+	for {
+		vs := c.i
+		if !c.skip() {
+			return false
+		}
+		if !fn(Raw(s[vs:c.i])) {
+			return true
+		}
+		if c.i >= len(s) {
+			return false
+		}
+		if s[c.i] == ']' {
+			return c.i+1 == len(s)
+		}
+		if s[c.i] != ',' {
+			return false
+		}
+		c.i++
+	}
+}
+
+// skipStr moves past a canonical JSON string literal starting at c.i == '"'.
+func (c *canon) skipStr() bool {
+	c.i++
+	s := c.s
+	for c.i < len(s) {
+		for c.i+8 <= len(s) {
+			x := uint64(s[c.i]) | uint64(s[c.i+1])<<8 | uint64(s[c.i+2])<<16 | uint64(s[c.i+3])<<24 |
+				uint64(s[c.i+4])<<32 | uint64(s[c.i+5])<<40 | uint64(s[c.i+6])<<48 | uint64(s[c.i+7])<<56
+			q := x ^ (swarLo * '"')
+			b := x ^ (swarLo * '\\')
+			if ((q-swarLo)&^q|(b-swarLo)&^b)&swarHi != 0 {
+				break
+			}
+			c.i += 8
+		}
+		if c.i >= len(s) {
+			break
+		}
+		switch s[c.i] {
+		case '"':
+			c.i++
+			return true
+		case '\\':
+			c.i += 2
+		default:
+			c.i++
+		}
+	}
+	return false
+}
+
 // skip moves past the canonical value at c.i.
 func (c *canon) skip() bool {
 	depth := 0
 	for c.i < len(c.s) {
 		switch c.s[c.i] {
 		case '"':
-			if !c.str() {
+			if !c.skipStr() {
 				return false
 			}
 		case '{', '[':

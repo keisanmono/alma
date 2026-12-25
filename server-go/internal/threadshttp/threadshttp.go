@@ -769,6 +769,19 @@ func rawMetadataOK(tx dbtx, id string) (bool, error) {
 // value whose spread this port does not reproduce (a non-empty string or
 // an array spreads its indices).
 func spreadBase(v any) (*jsonx.Object, bool) {
+	if r, ok := v.(jsonx.Raw); ok {
+		if r == "{}" {
+			return jsonx.NewObject(), true
+		}
+		p, err := jsonx.Parse([]byte(r))
+		if err != nil {
+			return nil, false
+		}
+		if o, ok := jsonx.AsObject(p); ok {
+			return o, true
+		}
+		v = p
+	}
 	if o, ok := jsonx.AsObject(v); ok {
 		return o.Clone(), true
 	}
