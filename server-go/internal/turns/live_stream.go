@@ -124,7 +124,19 @@ func (r *Runner) OverlayLiveMessages(threadID string, thread *jsonx.Object) bool
 		}
 		msgObj, ok := row.Val("message").(*jsonx.Object)
 		if !ok {
-			continue
+			rawMsg, isRaw := row.Val("message").(jsonx.Raw)
+			if !isRaw {
+				continue
+			}
+			parsedMsg, err := jsonx.Parse([]byte(rawMsg))
+			if err != nil {
+				continue
+			}
+			msgObj, ok = parsedMsg.(*jsonx.Object)
+			if !ok {
+				continue
+			}
+			row.Set("message", msgObj)
 		}
 		raw, err := json.Marshal(snap.parts)
 		if err != nil {

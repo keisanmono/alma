@@ -332,13 +332,14 @@ func readThreadWindow(tx dbtx, id string, win *threadWindowReq, live ...bool) (*
 // false as Node's read does and answers in that same read: the rebuilt
 // check and the settled audit (Node's ran before its repairs) are skipped.
 func readThreadWindowAt(tx dbtx, id string, win *threadWindowReq, repaired bool, live ...bool) (*jsonx.Object, error) {
-	return readThreadWindowWF(tx, id, win, repaired, false, live...)
+	return readThreadWindowWF(tx, id, win, repaired, false, false, live...)
 }
 
 // readThreadWindowWF is readThreadWindowAt; wellFormed is a read answered
 // only as a well-formed JSON response (G262), where a lone surrogate comes
-// out as U+FFFD in Node too.
-func readThreadWindowWF(tx dbtx, id string, win *threadWindowReq, repaired, wellFormed bool, live ...bool) (*jsonx.Object, error) {
+// out as U+FFFD in Node too; raw leaves canonical JSON columns as jsonx.Raw
+// so getThread skips parsing and re-encoding message payloads.
+func readThreadWindowWF(tx dbtx, id string, win *threadWindowReq, repaired, wellFormed, raw bool, live ...bool) (*jsonx.Object, error) {
 	t, err := threadsTable.One(tx, `WHERE "id" = ?`, id)
 	if err != nil || t == nil {
 		return nil, err
@@ -350,12 +351,12 @@ func readThreadWindowWF(tx dbtx, id string, win *threadWindowReq, repaired, well
 	if !ok {
 		return nil, deferWhy("metadata not an object") // the lazy activePath migration writes
 	}
-	raw, ok := meta.Val("activePath").([]any)
+	rawPath, ok := meta.Val("activePath").([]any)
 	if !ok {
 		return nil, deferWhy("no activePath array")
 	}
-	path := make([]string, len(raw))
-	for i, v := range raw {
+	path := make([]string, len(rawPath))
+	for i, v := range rawPath {
 		if path[i], ok = v.(string); !ok {
 			return nil, deferWhy("activePath entry not a string")
 		}
@@ -446,7 +447,11 @@ func readThreadWindowWF(tx dbtx, id string, win *threadWindowReq, repaired, well
 		for i, mid := range path {
 			args[i] = mid
 		}
-		rows, err := messagesTable.All(tx, `WHERE "id" IN (?`+strings.Repeat(", ?", len(path)-1)+`)`, args...)
+		read := messagesTable.All
+		if raw {
+			read = messagesTable.AllRaw
+		}
+		rows, err := read(tx, `WHERE "id" IN (?`+strings.Repeat(", ?", len(path)-1)+`)`, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -507,17 +512,55 @@ func readThreadWindowWF(tx dbtx, id string, win *threadWindowReq, repaired, well
 // cronEnvelope is the injected envelope of older cron jobs.
 const cronEnvelope = `[System Event - CronJob "`
 
+// rawCronEnvelopePrefix is the canonical JSON string prefix for cronEnvelope.
+const rawCronEnvelopePrefix = `"[System Event - CronJob \"`
+
 var automatedSources = map[string]bool{"cron": true, "heartbeat": true, "system": true, "loop": true, "goal": true, "background-resume": true, "auto": true}
 
 // userParticipation is shared/lib/conversationTime.ts isUserParticipation;
 // errDefer where Node's would throw.
 func userParticipation(row *jsonx.Object) (bool, error) {
-	msg, ok := jsonx.AsObject(row.Val("message"))
-	if !ok {
-		return false, errDefer
-	}
-	if msg.Val("role") != "user" || jsonx.Truthy(row.Val("parentToolCallId")) {
-		return false, nil
+	rawMsg, isRaw := row.Val("message").(jsonx.Raw)
+	var msg *jsonx.Object
+	var partsRaw jsonx.Raw
+	var hasPartsRaw bool
+	if isRaw {
+		if len(rawMsg) < 2 || rawMsg[0] != '{' {
+			return false, errDefer
+		}
+		var isUser, sawRole bool
+		ok := jsonx.RawForEachObject(rawMsg, func(key string, val jsonx.Raw) bool {
+			switch key {
+			case `"role"`:
+				sawRole = true
+				isUser = val == `"user"`
+				if !isUser || hasPartsRaw {
+					return false
+				}
+			case `"parts"`:
+				partsRaw = val
+				hasPartsRaw = true
+				if sawRole {
+					return false
+				}
+			}
+			return true
+		})
+		if !ok {
+			return false, errDefer
+		}
+		if !isUser || jsonx.Truthy(row.Val("parentToolCallId")) {
+			return false, nil
+		}
+	} else {
+		var ok bool
+		msg, ok = jsonx.AsObject(row.Val("message"))
+		if !ok {
+			return false, errDefer
+		}
+		if msg.Val("role") != "user" || jsonx.Truthy(row.Val("parentToolCallId")) {
+			return false, nil
+		}
 	}
 	meta, _ := jsonx.AsObject(row.Val("metadata"))
 	if meta != nil {
@@ -532,6 +575,59 @@ func userParticipation(row *jsonx.Object) (bool, error) {
 		case []any:
 			return false, errDefer // String([…]) joins
 		}
+	}
+	if isRaw {
+		if !hasPartsRaw || partsRaw == "null" {
+			return true, nil
+		}
+		if len(partsRaw) < 2 || partsRaw[0] != '[' {
+			return false, errDefer
+		}
+		res, decided, deferErr := true, false, false
+		ok := jsonx.RawForEachArray(partsRaw, func(elem jsonx.Raw) bool {
+			if elem == "null" {
+				deferErr = true
+				return false
+			}
+			if len(elem) >= 2 && elem[0] == '{' {
+				var isText bool
+				var textVal jsonx.Raw
+				var hasText bool
+				if !jsonx.RawForEachObject(elem, func(k string, v jsonx.Raw) bool {
+					switch k {
+					case `"type"`:
+						isText = v == `"text"`
+						if !isText || hasText {
+							return false
+						}
+					case `"text"`:
+						textVal = v
+						hasText = true
+						if isText {
+							return false
+						}
+					}
+					return true
+				}) {
+					deferErr = true
+					return false
+				}
+				if isText {
+					isStr := hasText && len(textVal) >= 2 && textVal[0] == '"'
+					res = !isStr || !strings.HasPrefix(string(textVal), rawCronEnvelopePrefix)
+					decided = true
+					return false
+				}
+			}
+			return true
+		})
+		if !ok || deferErr {
+			return false, errDefer
+		}
+		if decided {
+			return res, nil
+		}
+		return true, nil
 	}
 	parts, has := msg.Get("parts")
 	if !has || parts == nil {
@@ -600,6 +696,9 @@ func chronology(rows []any) (*jsonx.Object, error) {
 // output carrying an image): those reads and copies stay Node's. A part
 // whose shape would make those helpers throw defers too.
 func imageLike(msg any) (bool, error) {
+	if rawMsg, ok := msg.(jsonx.Raw); ok {
+		return imageLikeRaw(rawMsg)
+	}
 	m, ok := jsonx.AsObject(msg)
 	if !ok {
 		return false, errDefer
@@ -625,6 +724,72 @@ func imageLike(msg any) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+func imageLikeRaw(rawMsg jsonx.Raw) (bool, error) {
+	if len(rawMsg) < 2 || rawMsg[0] != '{' {
+		return false, errDefer
+	}
+	var partsRaw jsonx.Raw
+	var hasParts bool
+	if !jsonx.RawForEachObject(rawMsg, func(key string, val jsonx.Raw) bool {
+		if key == `"parts"` {
+			partsRaw = val
+			hasParts = true
+			return false
+		}
+		return true
+	}) {
+		return false, errDefer
+	}
+	if !hasParts || partsRaw == "null" {
+		return false, nil
+	}
+	if len(partsRaw) < 2 || partsRaw[0] != '[' {
+		return false, errDefer
+	}
+	found, deferErr := false, false
+	ok := jsonx.RawForEachArray(partsRaw, func(elem jsonx.Raw) bool {
+		if len(elem) < 2 || elem[0] != '{' {
+			deferErr = true
+			return false
+		}
+		es := string(elem)
+		if !strings.Contains(es, `"type":"file"`) && !strings.Contains(es, `"output":{`) {
+			return true
+		}
+		if !jsonx.RawForEachObject(elem, func(k string, v jsonx.Raw) bool {
+			if k == `"type"` && v == `"file"` {
+				found = true
+				return false
+			}
+			if k == `"output"` && len(v) >= 2 && v[0] == '{' {
+				vs := string(v)
+				if !strings.Contains(vs, `"image_base64":`) && !strings.Contains(vs, `"image_cache_file":`) {
+					return true
+				}
+				jsonx.RawForEachObject(v, func(okKey string, _ jsonx.Raw) bool {
+					if okKey == `"image_base64"` || okKey == `"image_cache_file"` {
+						found = true
+						return false
+					}
+					return true
+				})
+				if found {
+					return false
+				}
+			}
+			return true
+		}) {
+			deferErr = true
+			return false
+		}
+		return !found
+	})
+	if !ok || deferErr {
+		return false, errDefer
+	}
+	return found, nil
 }
 
 func (s *Service) getThread(w http.ResponseWriter, r *http.Request, _ []byte, _ bool) error {
@@ -1072,7 +1237,7 @@ func readGetThreadImages(tx dbtx, id string, live bool, images func(dbtx, *jsonx
 // readGetThreadImagesAt is readGetThreadImages after a dead-path repair
 // when repaired (readThreadWindowAt).
 func readGetThreadImagesAt(tx dbtx, id string, live bool, images func(dbtx, *jsonx.Object) string, w *threadWindowReq, repaired bool) (*jsonx.Object, error) {
-	t, err := readThreadWindowWF(tx, id, w, repaired, true, live)
+	t, err := readThreadWindowWF(tx, id, w, repaired, true, true, live)
 	if err != nil || t == nil {
 		return t, err
 	}
@@ -1103,6 +1268,13 @@ func readGetThreadImagesAt(tx dbtx, id string, live bool, images func(dbtx, *jso
 		}
 		if images == nil {
 			return nil, deferWhy("image parts")
+		}
+		if r, ok := row.Val("message").(jsonx.Raw); ok {
+			parsed, err := jsonx.Parse([]byte(r))
+			if err != nil {
+				return nil, deferWhy("image parts")
+			}
+			row.Set("message", parsed)
 		}
 		if why := images(tx, row); why != "" {
 			if why == staleGalleryWhy {

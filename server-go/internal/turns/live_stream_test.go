@@ -89,6 +89,57 @@ func TestOverlayLiveMessagesReplacesPartsAndSetsWatermark(t *testing.T) {
 	}
 }
 
+func TestOverlayLiveMessagesMaterializesRawMessage(t *testing.T) {
+	r := &Runner{}
+	r.setLiveMsg("t1", "m1", "go-turn-9", 4, []ai.UIMessagePart{
+		{Type: "text", Text: "live raw overlay", State: "streaming"},
+	})
+	row := jsonx.NewObject()
+	row.Set("id", "m1")
+	row.Set("threadId", "t1")
+	row.Set("message", jsonx.Raw(`{"id":"u1","role":"assistant","parts":[{"type":"text","text":"stale"}]}`))
+	meta := jsonx.NewObject()
+	meta.Set("slotId", "s1")
+	row.Set("metadata", meta)
+	thread := jsonx.NewObject()
+	thread.Set("id", "t1")
+	thread.Set("messages", []any{row})
+
+	if !r.OverlayLiveMessages("t1", thread) {
+		t.Fatal("OverlayLiveMessages returned false for jsonx.Raw row")
+	}
+	if _, ok := row.Val("message").(*jsonx.Object); !ok {
+		t.Fatalf("row message was not materialized to *jsonx.Object: %T", row.Val("message"))
+	}
+
+	var out struct {
+		Messages []struct {
+			Message struct {
+				Parts []struct {
+					Type  string `json:"type"`
+					Text  string `json:"text"`
+					State string `json:"state"`
+				} `json:"parts"`
+			} `json:"message"`
+			Metadata struct {
+				SlotID      string `json:"slotId"`
+				StreamEpoch string `json:"streamEpoch"`
+				StreamSeq   int64  `json:"streamSeq"`
+			} `json:"metadata"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(jsonx.Marshal(thread), &out); err != nil {
+		t.Fatalf("unmarshal overlaid thread: %v", err)
+	}
+	got := out.Messages[0]
+	if got.Metadata.SlotID != "s1" || got.Metadata.StreamEpoch != "go-turn-9" || got.Metadata.StreamSeq != 4 {
+		t.Fatalf("unexpected metadata: %+v", got.Metadata)
+	}
+	if len(got.Message.Parts) != 1 || got.Message.Parts[0].Text != "live raw overlay" {
+		t.Fatalf("unexpected parts: %+v", got.Message.Parts)
+	}
+}
+
 func TestSubagentStreamBuffersOutOfOrderDeltasAndDedupesPartAdd(t *testing.T) {
 	r := &Runner{}
 	s := r.newSubagentStream(subagentStreamCtx{

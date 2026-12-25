@@ -97,6 +97,75 @@ func TestRawField(t *testing.T) {
 	}
 }
 
+func TestRawForEachObjectAndArray(t *testing.T) {
+	r := Raw(`{"a":{"x":[1,"}\""]},"b":"c,d]","n":null,"z":[]}`)
+	var keys, vals []string
+	if !RawForEachObject(r, func(k string, v Raw) bool {
+		keys = append(keys, k)
+		vals = append(vals, string(v))
+		return true
+	}) {
+		t.Fatal("RawForEachObject returned false")
+	}
+	wantKeys := []string{`"a"`, `"b"`, `"n"`, `"z"`}
+	wantVals := []string{`{"x":[1,"}\""]}`, `"c,d]"`, `null`, `[]`}
+	if strings.Join(keys, "|") != strings.Join(wantKeys, "|") || strings.Join(vals, "|") != strings.Join(wantVals, "|") {
+		t.Fatalf("got keys=%v vals=%v", keys, vals)
+	}
+
+	// Early stop.
+	seen := 0
+	if !RawForEachObject(r, func(k string, _ Raw) bool {
+		seen++
+		return k != `"b"`
+	}) || seen != 2 {
+		t.Fatalf("early stop object: seen=%d", seen)
+	}
+
+	// Empty object and non-objects.
+	if !RawForEachObject(Raw(`{}`), func(string, Raw) bool { t.Fatal("empty called fn"); return true }) {
+		t.Fatal("empty object returned false")
+	}
+	for _, bad := range []string{`[]`, `null`, `"x"`, `123`, ``, `{`} {
+		if RawForEachObject(Raw(bad), func(string, Raw) bool { return true }) {
+			t.Errorf("RawForEachObject(%q) = true, want false", bad)
+		}
+	}
+
+	// Array iteration.
+	arr := Raw(`[1,"a,b]",{"k":[2,3]},null,true]`)
+	var elems []string
+	if !RawForEachArray(arr, func(e Raw) bool {
+		elems = append(elems, string(e))
+		return true
+	}) {
+		t.Fatal("RawForEachArray returned false")
+	}
+	wantElems := []string{`1`, `"a,b]"`, `{"k":[2,3]}`, `null`, `true`}
+	if strings.Join(elems, "|") != strings.Join(wantElems, "|") {
+		t.Fatalf("got elems=%v", elems)
+	}
+
+	// Early stop array.
+	seen = 0
+	if !RawForEachArray(arr, func(e Raw) bool {
+		seen++
+		return e != `"a,b]"`
+	}) || seen != 2 {
+		t.Fatalf("early stop array: seen=%d", seen)
+	}
+
+	// Empty array and non-arrays.
+	if !RawForEachArray(Raw(`[]`), func(Raw) bool { t.Fatal("empty called fn"); return true }) {
+		t.Fatal("empty array returned false")
+	}
+	for _, bad := range []string{`{}`, `null`, `"x"`, `123`, ``, `[`} {
+		if RawForEachArray(Raw(bad), func(Raw) bool { return true }) {
+			t.Errorf("RawForEachArray(%q) = true, want false", bad)
+		}
+	}
+}
+
 func FuzzCanonical(f *testing.F) {
 	for _, s := range []string{`{"a":[1,2.5,"x\n"],"0":null}`, `"\u001f"`, `[{"b":1,"a":2}]`, `1e21`, `-1.5e-7`} {
 		f.Add(s)
