@@ -4233,6 +4233,31 @@ export class DatabaseService {
         return result;
     }
 
+    getMessagesByIds(ids: string[]): ChatMessage[] {
+        if (!this.db) {
+            throw new Error('Database not initialized');
+        }
+        if (ids.length === 0) return [];
+
+        const uniqueIds = [...new Set(ids)];
+        const byId = new Map<string, ChatMessage>();
+        const chunkSize = 500;
+        for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+            const chunk = uniqueIds.slice(i, i + chunkSize);
+            const rows = this.db.select().from(chatMessages).where(inArray(chatMessages.id, chunk)).all();
+            for (const row of rows) {
+                byId.set(row.id, row);
+            }
+        }
+
+        const ordered: ChatMessage[] = [];
+        for (const id of ids) {
+            const row = byId.get(id);
+            if (row) ordered.push(row);
+        }
+        return ordered;
+    }
+
     /**
      * The row a client send with this optimistic id already wrote (send-dedupe.ts).
      * Only rows since `sinceIso`, through the (thread_id, timestamp) index: a
@@ -6402,6 +6427,59 @@ export class DatabaseService {
 
         if (isUserParticipation(result)) void indexMessageTimeClues(this, result.id).catch(() => {});
         return result;
+    }
+
+    updateMessagesMetadataBatch(updates: Array<{ id: string; metadata: ChatMessageMetadata }>): ChatMessage[] {
+        if (!this.db || !this.sqlite) {
+            throw new Error('Database not initialized');
+        }
+        if (updates.length === 0) return [];
+
+        const updatedRows = this.sqlite.transaction(() => {
+            const existingRows = this.getMessagesByIds(updates.map(u => u.id));
+            const existingById = new Map<string, ChatMessage>();
+            for (const row of existingRows) {
+                existingById.set(row.id, row);
+            }
+
+            const now = new Date().toISOString();
+            const results: ChatMessage[] = [];
+            for (const { id, metadata } of updates) {
+                const existing = existingById.get(id);
+                if (!existing) {
+                    continue;
+                }
+
+                const currentMetadata = (existing.metadata || {}) as ChatMessageMetadata;
+                const mergedMetadata: ChatMessageMetadata = { ...currentMetadata, ...metadata };
+
+                if (currentMetadata.usage || metadata.usage) {
+                    mergedMetadata.usage = {
+                        ...(currentMetadata.usage || {}),
+                        ...(metadata.usage || {}),
+                    };
+                }
+
+                const result = this.db!
+                    .update(chatMessages)
+                    .set({ metadata: mergedMetadata, updatedAt: now })
+                    .where(eq(chatMessages.id, id))
+                    .returning()
+                    .get();
+
+                if (result) {
+                    existingById.set(result.id, result);
+                    results.push(result);
+                }
+            }
+
+            return results;
+        })();
+
+        for (const row of updatedRows) {
+            if (isUserParticipation(row)) void indexMessageTimeClues(this, row.id).catch(() => {});
+        }
+        return updatedRows;
     }
 
     updateMessageContentAndMetadata(messageId: string, message: UIMessage, metadata: ChatMessageMetadata): ChatMessage | undefined {
