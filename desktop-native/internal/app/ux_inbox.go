@@ -82,10 +82,31 @@ func (a *App) inboxWorking(id string, now time.Time) bool {
 	return ok && now.Before(until)
 }
 
+// inboxEarliestHold returns the earliest active hold expiry timestamp in
+// inbox.held, or the zero Time when no thread is in the hold window.
+func inboxEarliestHold() time.Time {
+	if len(inbox.held) == 0 {
+		return time.Time{}
+	}
+	var earliest time.Time
+	for _, until := range inbox.held {
+		if earliest.IsZero() || until.Before(earliest) {
+			earliest = until
+		}
+	}
+	return earliest
+}
+
 // inboxSplit parts the rows into the Working group and the rest, keeping
 // nested lead/legion/fork trees united so a running member never detaches
 // from its commander as a standalone row.
 func (a *App) inboxSplit(rows []int) (work, rest []int) {
+	return a.inboxSplitWith(rows, a.lgNestIndex(rows))
+}
+
+// inboxSplitWith is inboxSplit reusing a precomputed *lgNestIdx so the caller
+// does not rebuild the Legion index twice in the same frame.
+func (a *App) inboxSplitWith(rows []int, lgIdx *lgNestIdx) (work, rest []int) {
 	st := &inbox
 	if !st.read {
 		st.read = true
@@ -103,8 +124,8 @@ func (a *App) inboxSplit(rows []int) (work, rest []int) {
 
 	parent := a.sbNestParents()
 	var lgGroup map[string]string
-	if idx := a.lgNestIndex(rows); idx != nil {
-		lgGroup = idx.groupOf
+	if lgIdx != nil {
+		lgGroup = lgIdx.groupOf
 	}
 	grouped := len(parent) > 0 || len(lgGroup) > 0
 
@@ -270,5 +291,6 @@ func (a *App) inboxHeader(c *ui.Context, p *theme.Palette, n int) {
 		if !inbox.open && a.inboxWorking(a.current, time.Now()) {
 			inbox.shut = a.current
 		}
+		a.sbStatusTouch()
 	}
 }

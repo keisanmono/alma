@@ -100,6 +100,7 @@ func (a *App) ux31QuestionShown(s *msgPendState, q api.QuestionRequest) {
 // ux31Settle drops the cards of approvals and questions no longer
 // pending.
 func (a *App) ux31Settle(s *msgPendState) {
+	a.sbStatusTouch()
 	if len(ux31Cards) == 0 {
 		return
 	}

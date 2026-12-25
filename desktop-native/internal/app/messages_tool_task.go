@@ -154,6 +154,7 @@ func (a *App) msgSubApplySnapshot(subagentThreads []string) {
 	}
 	a.sb.gtdRev++
 	a.sbTouch()
+	a.sbStatusTouch()
 	a.ux22AwakeSync()
 }
 
@@ -222,6 +223,7 @@ func (a *App) msgSubOnEvent(typ string, data json.RawMessage) {
 	if a.msgSubHasRunning(tid) != wasRunning {
 		a.sb.gtdRev++
 		a.sbTouch()
+		a.sbStatusTouch()
 		a.ux22AwakeSync()
 	}
 }
@@ -328,6 +330,7 @@ func (a *App) msgSubTakeLive(threadID string, live []api.MsgLiveSubagent) {
 	if a.msgSubHasRunning(threadID) != wasRunning {
 		a.sb.gtdRev++
 		a.sbTouch()
+		a.sbStatusTouch()
 		a.ux22AwakeSync()
 	}
 }
@@ -399,6 +402,7 @@ func (a *App) msgSubSettle(threadID string) {
 			if a.msgSubHasRunning(threadID) != wasRunning {
 				a.sb.gtdRev++
 				a.sbTouch()
+				a.sbStatusTouch()
 				a.ux22AwakeSync()
 			}
 		})

@@ -137,46 +137,88 @@ func (a *App) threadListView(c *ui.Context, p *theme.Palette, collapsed bool) {
 	}
 	var work []int
 	var workFlat, mainFlat []lgFlatRow
+	var items []sbSimpleItem
+	extra := 0
 	if !a.selectMode && !collapsed {
-		work, rows = a.inboxSplit(rows) // ux_inbox.go: background work folds into Working
-		// Into last frame's arrays: built every frame, 3,000 chats made
-		// 0.8 MB of garbage a frame (a.sb.flatBuf, a.sb.itemsBuf).
-		mainFlat = a.sbExpandTreeTo(a.sb.flatBuf, rows, true, true)
-		a.sb.flatBuf = mainFlat
-		clear(mainFlat[len(mainFlat):cap(mainFlat)])
-		if len(work) > 0 {
-			workFlat = a.sbExpandTree(work, true, false)
-			// Record depth, kids & Legion leaf placement for rows inside Working without wiping mainFlat's marks.
-			n := &a.leadHub().nest
-			for _, fr := range workFlat {
-				if fr.kind == lgFlatThread {
-					if t := a.sbThread(fr.rowIdx); t != nil {
-						if fr.depth > 0 {
-							n.depth[t.ID] = fr.depth
-						}
-						if fr.kids > 0 {
-							n.kids[t.ID] = fr.kids
-						}
-						if fr.isLeaf {
-							if n.lgLeaf == nil {
-								n.lgLeaf = map[string]lgLeafInfo{}
+		m := &a.sb.simple
+		key := a.sbSimpleKeyNow(collapsed)
+		holdExpired := false
+		if !m.holdUntil.IsZero() || len(inbox.held) > 0 {
+			earliest := inboxEarliestHold()
+			if earliest != m.holdUntil || (!earliest.IsZero() && !time.Now().Before(earliest)) {
+				holdExpired = true
+			}
+		}
+		if m.valid && m.key == key && !holdExpired {
+			work = m.work
+			workFlat = m.workFlat
+			mainFlat = m.mainFlat
+			rows = m.rows
+			items = m.items
+			extra = m.extra
+		} else {
+			lgIdx := a.lgNestIndex(rows)
+			var rest []int
+			work, rest = a.inboxSplitWith(rows, lgIdx) // ux_inbox.go: background work folds into Working
+			// Into last frame's arrays: built on cache miss, 3,000 chats made
+			// 0.8 MB of garbage a frame (a.sb.flatBuf, a.sb.itemsBuf).
+			mainFlat = a.sbExpandTreeToWith(a.sb.flatBuf, rest, true, true, lgIdx)
+			a.sb.flatBuf = mainFlat
+			clear(mainFlat[len(mainFlat):cap(mainFlat)])
+			if len(work) > 0 {
+				workFlat = a.sbExpandTreeToWith(nil, work, true, false, lgIdx)
+				// Record depth, kids & Legion leaf placement for rows inside Working without wiping mainFlat's marks.
+				n := &a.leadHub().nest
+				for _, fr := range workFlat {
+					if fr.kind == lgFlatThread {
+						if t := a.sbThread(fr.rowIdx); t != nil {
+							if fr.depth > 0 {
+								n.depth[t.ID] = fr.depth
 							}
-							n.lgLeaf[t.ID] = fr.leaf
+							if fr.kids > 0 {
+								n.kids[t.ID] = fr.kids
+							}
+							if fr.isLeaf {
+								if n.lgLeaf == nil {
+									n.lgLeaf = map[string]lgLeafInfo{}
+								}
+								n.lgLeaf[t.ID] = fr.leaf
+							}
 						}
 					}
 				}
 			}
-		}
-		rows = rows[:0]
-		for _, fr := range mainFlat {
-			if fr.kind == lgFlatThread {
-				rows = append(rows, fr.rowIdx)
+			cachedRows := m.rows[:0]
+			for _, fr := range mainFlat {
+				if fr.kind == lgFlatThread {
+					cachedRows = append(cachedRows, fr.rowIdx)
+				}
+			}
+			rows = cachedRows
+			items = a.sbBuildSimpleFlatItemsTo(a.sb.itemsBuf, mainFlat)
+			a.sb.itemsBuf = items
+			clear(items[len(items):cap(items)])
+			extra = inbox.extra
+			// Sync inbox fields that inboxSplitWith may have initialized or cleared.
+			key.inboxRead = inbox.read
+			key.inboxOpen = inbox.open
+			key.inboxShut = inbox.shut
+			*m = sbSimpleMemo{
+				key:       key,
+				valid:     true,
+				work:      work,
+				workFlat:  workFlat,
+				mainFlat:  mainFlat,
+				rows:      rows,
+				items:     items,
+				extra:     extra,
+				holdUntil: inboxEarliestHold(),
 			}
 		}
 	}
 	mo := &a.sb.mo
 	mo.shown = rows
-	hasTop := !collapsed && (pers || a.sbBotsShown() || (!a.selectMode && a.hdsMergeShows()) || len(work)+inbox.extra > 0)
+	hasTop := !collapsed && (pers || a.sbBotsShown() || (!a.selectMode && a.hdsMergeShows()) || len(work)+extra > 0)
 	lead := 0
 	if hasTop {
 		lead = 1
@@ -190,12 +232,6 @@ func (a *App) threadListView(c *ui.Context, p *theme.Palette, collapsed bool) {
 		g.begin(p, mgRowRadius) // the sliding selection (mg_glide.go)
 		if !collapsed {
 			a.sb.glideIn = g
-		}
-		var items []sbSimpleItem
-		if !a.selectMode && !collapsed {
-			items = a.sbBuildSimpleFlatItemsTo(a.sb.itemsBuf, mainFlat)
-			a.sb.itemsBuf = items
-			clear(items[len(items):cap(items)])
 		}
 		a.sb.simpleItems = items
 		a.ux20RevealCurrent()
@@ -215,8 +251,8 @@ func (a *App) threadListView(c *ui.Context, p *theme.Palette, collapsed bool) {
 					if !a.selectMode {
 						a.hdsMergeSection(c, p) // herdr's agents over the threads (hds_merge.go)
 					}
-					if len(work)+inbox.extra > 0 {
-						a.inboxHeader(c, p, len(work)+inbox.extra)
+					if len(work)+extra > 0 {
+						a.inboxHeader(c, p, len(work)+extra)
 						if inbox.open {
 							_, _, _, denGap := p1DenRow()
 							for _, fr := range workFlat {

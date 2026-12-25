@@ -28,6 +28,7 @@ func (a *App) ux26OnError(id string) {
 	}
 	st.failed[id] = true
 	a.unread[id] = true
+	a.sbStatusTouch()
 }
 
 // ux26Failed reports whether id's unread mark is a failure's.
@@ -37,7 +38,10 @@ func (a *App) ux26Failed(id string) bool {
 
 // ux26Clear is a new turn on id: whatever failed before is behind it.
 func (a *App) ux26Clear(id string) {
-	delete(a.w8().failed, id)
+	if a.w8().failed[id] {
+		delete(a.w8().failed, id)
+		a.sbStatusTouch()
+	}
 }
 
 // ux26DotColor is id's unread dot: sky, or red when the reply failed.

@@ -43,7 +43,8 @@ type sbState struct {
 
 	// ver bumps on every local change the caches read (favorite, status,
 	// labels, pins), with the thread slice's identity.
-	ver int
+	ver       int
+	statusVer int // bumps on generating, waiting, failed, or subagent status changes
 
 	// Simple: the visible threads, as indices into a.threads.
 	visKey sbVisKey
@@ -52,6 +53,11 @@ type sbState struct {
 	bgVis  []*api.Thread
 	arKey  sbListKey
 	arVis  []*api.Thread
+	simple sbSimpleMemo
+
+	// Per-App counters for Simple sidebar rebuild telemetry and regression tests.
+	lgNestIdxCalls   int
+	simpleItemsCalls int
 
 	// External chats: the list is refetched when the toggle changes.
 	extSeen bool
@@ -185,6 +191,42 @@ type sbProjKey struct {
 	filt     uint64 // sb_filter.go
 }
 
+// sbSimpleKey versions every input read by the Simple sidebar pipeline
+// (inboxSplit, sbExpandTreeTo, sbBuildSimpleFlatItemsTo) so steady frames
+// reuse the previous build without allocations.
+type sbSimpleKey struct {
+	vis        sbVisKey
+	current    string
+	settings   int
+	rev        int
+	leadVer    int
+	statusVer  int
+	genN       int
+	sides      int
+	groupSig   uint64
+	inboxRead  bool
+	inboxOpen  bool
+	inboxShut  string
+	selectMode bool
+	collapsed  bool
+	herdrHost  string
+	herdrPane  string
+}
+
+// sbSimpleMemo caches the Simple sidebar's split, expanded tree, and flat
+// items across unchanged UI frames.
+type sbSimpleMemo struct {
+	key       sbSimpleKey
+	valid     bool
+	work      []int
+	workFlat  []lgFlatRow
+	mainFlat  []lgFlatRow
+	rows      []int
+	items     []sbSimpleItem
+	extra     int
+	holdUntil time.Time
+}
+
 // sbInit seeds the maps once.
 func (a *App) sbInit() {
 	s := &a.sb
@@ -249,6 +291,58 @@ func (a *App) sbInit() {
 
 // sbTouch invalidates the caches after a local change to a thread.
 func (a *App) sbTouch() { a.sb.ver++ }
+
+// sbStatusTouch invalidates caches that depend on working, waiting, failed, or
+// subagent thread status.
+func (a *App) sbStatusTouch() { a.sb.statusVer++ }
+
+// sbCollapsedGroupsSig returns a cheap order-independent signature of
+// a.sb.collapsedGroups so direct map mutations also invalidate Simple memo.
+func (a *App) sbCollapsedGroupsSig() uint64 {
+	m := a.sb.collapsedGroups
+	if len(m) == 0 {
+		return 0
+	}
+	var sig uint64
+	var count uint64
+	for id, closed := range m {
+		if !closed {
+			continue
+		}
+		var h uint64 = 14695981039346656037
+		for i := 0; i < len(id); i++ {
+			h ^= uint64(id[i])
+			h *= 1099511628211
+		}
+		sig ^= h
+		count++
+	}
+	return sig ^ (count * 0x9e3779b97f4a7c15)
+}
+
+func (a *App) sbSimpleKeyNow(collapsed bool) sbSimpleKey {
+	h := a.leadHub()
+	k := sbSimpleKey{
+		vis:        a.sbVisKeyNow(),
+		current:    a.current,
+		settings:   a.sb.settingsVer,
+		rev:        a.sb.proj.rev,
+		leadVer:    h.allVer,
+		statusVer:  a.sb.statusVer,
+		genN:       len(a.generating),
+		sides:      len(ux34Load()),
+		groupSig:   a.sbCollapsedGroupsSig(),
+		inboxRead:  inbox.read,
+		inboxOpen:  inbox.open,
+		inboxShut:  inbox.shut,
+		selectMode: a.selectMode,
+		collapsed:  collapsed,
+	}
+	if len(h.legionOps) > 0 {
+		k.herdrHost, k.herdrPane = a.lgActiveHerdrTarget()
+	}
+	return k
+}
 
 func (a *App) sbVisKeyNow() sbVisKey {
 	k := sbVisKey{
