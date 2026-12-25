@@ -5421,12 +5421,43 @@ export class APIServer {
         }
     }
 
-    private enrichMessageForBroadcast(message: import('./database-sqlite').ChatMessage): import('./database-sqlite').ChatMessage {
+    private buildMessageVersionIndexBySlot(
+        threadId: string
+    ): Map<string, Array<{ id: string; slotId: string | null; createdAt: string }>> {
+        // Lightweight query - only fetches id, slotId, createdAt (no message content/images)
+        const versionInfo = databaseService.getMessageVersionInfoByThreadId(threadId);
+        const bySlot = new Map<string, Array<{ id: string; slotId: string | null; createdAt: string }>>();
+        for (const row of versionInfo) {
+            const slot = row.slotId || row.id;
+            let siblings = bySlot.get(slot);
+            if (!siblings) {
+                siblings = [];
+                bySlot.set(slot, siblings);
+            }
+            siblings.push(row);
+        }
+        for (const siblings of bySlot.values()) {
+            if (siblings.length > 1) {
+                siblings.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+            }
+        }
+        return bySlot;
+    }
+
+    private enrichMessageForBroadcast(
+        message: import('./database-sqlite').ChatMessage,
+        versionIndexBySlot?: Map<string, Array<{ id: string; slotId: string | null; createdAt: string }>>
+    ): import('./database-sqlite').ChatMessage {
         try {
-            // Use lightweight query - only fetches id, slotId, createdAt (no message content/images)
-            const versionInfo = databaseService.getMessageVersionInfoByThreadId(message.threadId);
             const slot = message.slotId || message.id;
-            const siblings = versionInfo.filter(m => (m.slotId || m.id) === slot).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+            let siblings: Array<{ id: string; slotId: string | null; createdAt: string }>;
+            if (versionIndexBySlot) {
+                siblings = versionIndexBySlot.get(slot) ?? [];
+            } else {
+                // Use lightweight query - only fetches id, slotId, createdAt (no message content/images)
+                const versionInfo = databaseService.getMessageVersionInfoByThreadId(message.threadId);
+                siblings = versionInfo.filter(m => (m.slotId || m.id) === slot).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+            }
             const idx = siblings.findIndex(s => s.id === message.id);
             const meta = (message.metadata || {}) as any;
             message.metadata = {
@@ -17503,21 +17534,32 @@ Write it in the same language as the user's message (or the agent's reply if the
         return id;
     }
 
+    /** Broadcast updated compacted rows and the indicator row using one precomputed version scan. */
+    private broadcastCompactionMessages(updatedMessages: ChatMessage[], indicatorDbMsg: ChatMessage): void {
+        let versionIndexBySlot: Map<string, Array<{ id: string; slotId: string | null; createdAt: string }>> | undefined;
+        try {
+            versionIndexBySlot = this.buildMessageVersionIndexBySlot(indicatorDbMsg.threadId);
+        } catch {
+            // Ignore version lookup errors; enrichMessageForBroadcast will handle fallback
+        }
+
+        for (const updatedMsg of updatedMessages) {
+            this.broadcastThreadSync('message_updated', this.enrichMessageForBroadcast(updatedMsg, versionIndexBySlot));
+        }
+
+        this.broadcastThreadSync('message_added', this.enrichMessageForBroadcast(indicatorDbMsg, versionIndexBySlot));
+    }
+
     /** persistCompactionResult's broadcasts (and its log), once the rows are written. */
     private broadcastCompactionPersisted(
         compactedDbIds: string[],
         indicatorDbMsg: ChatMessage,
-        counts: { compactedMessageCount: number; originalTokenCount: number; compactedTokenCount: number }
+        counts: { compactedMessageCount: number; originalTokenCount: number; compactedTokenCount: number },
+        preloadedUpdatedMessages?: ChatMessage[]
     ): void {
         // Broadcast metadata updates so frontend knows these messages are compacted
-        for (const dbId of compactedDbIds) {
-            const updatedMsg = databaseService.getMessageById(dbId);
-            if (updatedMsg) {
-                this.broadcastThreadSync('message_updated', this.enrichMessageForBroadcast(updatedMsg));
-            }
-        }
-
-        this.broadcastThreadSync('message_added', this.enrichMessageForBroadcast(indicatorDbMsg));
+        const updatedMessages = preloadedUpdatedMessages ?? databaseService.getMessagesByIds(compactedDbIds);
+        this.broadcastCompactionMessages(updatedMessages, indicatorDbMsg);
 
         console.log(
             `[Compaction] Persisted: ${counts.compactedMessageCount} messages marked, indicator added. ` +
@@ -17579,7 +17621,7 @@ Write it in the same language as the user's message (or the agent's reply if the
             const row = databaseService.getMessageById(indicatorId);
             if (row) return row;
         }
-        for (const { id, patch } of marks) databaseService.updateMessageMetadata(id, patch);
+        databaseService.updateMessagesMetadataBatch(marks.map(({ id, patch }) => ({ id, metadata: patch as ChatMessageMetadata })));
         return databaseService.addMessage(threadId, indicator, { appendToActivePath: true, metadata: indicatorMetadata })[0];
     }
 
@@ -17607,8 +17649,15 @@ Write it in the same language as the user's message (or the agent's reply if the
         // synchronous — finalizeTurn broadcasts generation_completed right
         // after, and the next send must find the indicator — so it is not
         // Go's (server-go/PLAN.md, compaction).
-        databaseService.writeTransaction(() =>
+        const persisted = databaseService.writeTransaction(() =>
             this.persistLiveCompactionRows(threadId, bubbleDbId, live, historyUiIds, turnStartedAtMs)
+        );
+        if (!persisted) return;
+
+        this.broadcastCompactionMessages(persisted.updatedMessages, persisted.indicatorDbMsg);
+        console.log(
+            `[AutoCompact] Persisted live compaction at turn end: ${persisted.markedRowCount} rows marked, bubble ${bubbleDbId} keeps parts from ${persisted.keepFromPart}/${persisted.totalParts}. ` +
+                `Tokens: ${live.originalTokens} -> ${live.compactedTokens}`
         );
     }
 
@@ -17618,11 +17667,17 @@ Write it in the same language as the user's message (or the agent's reply if the
         live: LiveTurnCompaction,
         historyUiIds: string[],
         turnStartedAtMs: number
-    ): void {
+    ): {
+        updatedMessages: ChatMessage[];
+        indicatorDbMsg: ChatMessage;
+        markedRowCount: number;
+        keepFromPart: number;
+        totalParts: number;
+    } | undefined {
         const bubble = databaseService.getMessageById(bubbleDbId);
         if (!bubble) {
             console.warn(`[AutoCompact] Live compaction not persisted: bubble ${bubbleDbId} not found`);
-            return;
+            return undefined;
         }
         const parts = (bubble.message as UIMessage).parts || [];
         const stepStarts = parts.map((part, index) => (part.type === 'step-start' ? index : -1)).filter(index => index >= 0);
@@ -17657,13 +17712,14 @@ Write it in the same language as the user's message (or the agent's reply if the
             console.warn(
                 `[AutoCompact] Live compaction not persisted: kept-tail anchor ${live.anchorToolCallId ?? '(none)'} is not in bubble ${bubbleDbId} and step ${live.keepFromStep} is past its ${stepStarts.length} steps`
             );
-            return;
+            return undefined;
         }
 
         const thread = databaseService.getThreadById(threadId);
         const activePath = Array.isArray(thread?.metadata?.activePath) ? new Set(thread!.metadata!.activePath as string[]) : null;
         const historyIdSet = new Set(historyUiIds);
         const compactedDbIds: string[] = [];
+        const metadataUpdates: Array<{ id: string; metadata: ChatMessageMetadata }> = [];
         for (const row of databaseService.getMessagesByThreadId(threadId)) {
             if (row.id === bubbleDbId || row.metadata?.isCompacted) continue;
             if (activePath && !activePath.has(row.id)) continue;
@@ -17671,17 +17727,14 @@ Write it in the same language as the user's message (or the agent's reply if the
             const createdMs = Date.parse(row.createdAt || row.timestamp || '');
             const isThisTurnIndicator = row.metadata?.isCompactionIndicator === true && Number.isFinite(createdMs) && createdMs >= turnStartedAtMs;
             if (!historyIdSet.has(uiId) && !isThisTurnIndicator) continue;
-            databaseService.updateMessageMetadata(row.id, { isCompacted: true });
+            metadataUpdates.push({ id: row.id, metadata: { isCompacted: true } });
             compactedDbIds.push(row.id);
         }
         if (keepFromPart > 0) {
-            databaseService.updateMessageMetadata(bubbleDbId, { compactedPartsBefore: keepFromPart });
+            metadataUpdates.push({ id: bubbleDbId, metadata: { compactedPartsBefore: keepFromPart } });
             compactedDbIds.push(bubbleDbId);
         }
-        for (const dbId of compactedDbIds) {
-            const updated = databaseService.getMessageById(dbId);
-            if (updated) this.broadcastThreadSync('message_updated', this.enrichMessageForBroadcast(updated));
-        }
+        const updatedMessages = databaseService.updateMessagesMetadataBatch(metadataUpdates);
 
         const compactedMessageCount = compactedDbIds.length;
         const liveTruncated = isTruncationSummary(live.summary);
@@ -17712,11 +17765,14 @@ Write it in the same language as the user's message (or the agent's reply if the
                 },
             }
         );
-        this.broadcastThreadSync('message_added', this.enrichMessageForBroadcast(indicatorDbMsg));
-        console.log(
-            `[AutoCompact] Persisted live compaction at turn end: ${compactedDbIds.length - (keepFromPart > 0 ? 1 : 0)} rows marked, bubble ${bubbleDbId} keeps parts from ${keepFromPart}/${parts.length}. ` +
-                `Tokens: ${live.originalTokens} -> ${live.compactedTokens}`
-        );
+
+        return {
+            updatedMessages,
+            indicatorDbMsg,
+            markedRowCount: compactedDbIds.length - (keepFromPart > 0 ? 1 : 0),
+            keepFromPart,
+            totalParts: parts.length,
+        };
     }
 
     /**
