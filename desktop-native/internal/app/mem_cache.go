@@ -494,6 +494,7 @@ func (a *App) trimIdleSubRuns(mt *msgToolStore) {
 // when an App window closes so secondary and remote windows do not leak
 // webviews, stores, timers, or state forever.
 func (a *App) cleanupAppCaches() {
+	a.fileLinkDetachRedraw()
 	a.plpClose() // plp_panel.go
 	hdcStatesMu.Lock()
 	hs := hdcStates[a]

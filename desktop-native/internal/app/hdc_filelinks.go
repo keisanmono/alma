@@ -108,9 +108,100 @@ type hdcReplyLinkKey struct {
 const (
 	hdcFileExistCap      = 4096
 	hdcFileMissedCap     = 1024
+	fileLinkDirsCap      = 4096
+	fileLinkDirMissedCap = 1024
+	fileLinkGitRootsCap  = 256
 	fileLinkProbeCap     = 256
 	fileLinkProbeWorkers = 2
 )
+
+// fileLinkBoundedCache is a two-generation bounded map (matching hdcLinked /
+// hdcCardsM) whose total size (curr + prev) never exceeds cap. Rotating drops
+// the older half instead of wiping the whole cache, and hits in prev promote
+// to curr so hot entries survive overflow bursts.
+type fileLinkBoundedCache[V any] struct {
+	cap  int
+	curr map[string]V
+	prev map[string]V
+}
+
+func newFileLinkBoundedCache[V any](cap int) fileLinkBoundedCache[V] {
+	if cap < 1 {
+		cap = 1
+	}
+	return fileLinkBoundedCache[V]{
+		cap:  cap,
+		curr: map[string]V{},
+		prev: map[string]V{},
+	}
+}
+
+func (c *fileLinkBoundedCache[V]) half() int {
+	h := c.cap / 2
+	if h < 1 {
+		return 1
+	}
+	return h
+}
+
+func (c *fileLinkBoundedCache[V]) get(k string) (V, bool) {
+	if v, ok := c.curr[k]; ok {
+		return v, true
+	}
+	if v, ok := c.prev[k]; ok {
+		delete(c.prev, k)
+		c.putCurr(k, v)
+		return v, true
+	}
+	var zero V
+	return zero, false
+}
+
+func (c *fileLinkBoundedCache[V]) has(k string) bool {
+	if _, ok := c.curr[k]; ok {
+		return true
+	}
+	_, ok := c.prev[k]
+	return ok
+}
+
+func (c *fileLinkBoundedCache[V]) putCurr(k string, v V) {
+	if c.curr == nil {
+		c.curr = map[string]V{}
+	}
+	if _, ok := c.curr[k]; ok {
+		c.curr[k] = v
+		return
+	}
+	if len(c.curr) >= c.half() {
+		if c.cap == 1 {
+			c.prev = map[string]V{}
+		} else {
+			c.prev = c.curr
+		}
+		c.curr = map[string]V{}
+	}
+	c.curr[k] = v
+}
+
+func (c *fileLinkBoundedCache[V]) set(k string, v V) {
+	delete(c.prev, k)
+	c.putCurr(k, v)
+}
+
+func (c *fileLinkBoundedCache[V]) del(k string) {
+	delete(c.curr, k)
+	delete(c.prev, k)
+}
+
+func (c *fileLinkBoundedCache[V]) len() int {
+	return len(c.curr) + len(c.prev)
+}
+
+func (c *fileLinkBoundedCache[V]) clear() {
+	c.curr = map[string]V{}
+	c.prev = map[string]V{}
+}
 
 type fileLinkProbeKind uint8
 
@@ -125,14 +216,22 @@ type fileLinkProbeJob struct {
 	path string
 }
 
+type fileLinkAppRedraw struct {
+	closed atomic.Bool
+	unreg  func()
+}
+
 var (
 	hdcFileMu      sync.Mutex
-	hdcFileExist   = map[string]bool{}
-	hdcFileMissed  = map[string]time.Time{}
+	hdcFileExist   = newFileLinkBoundedCache[bool](hdcFileExistCap)
+	hdcFileMissed  = newFileLinkBoundedCache[time.Time](hdcFileMissedCap)
 	hdcFilePending = map[string]bool{}
 	hdcLinkedMu    sync.Mutex
 	hdcLinked      = map[hdcReplyLinkKey]hdcLinkedText{}
 	hdcLinkedPrev  = map[hdcReplyLinkKey]hdcLinkedText{}
+
+	// Optional test hooks invoked between render computation and cache write-back.
+	hdcReplyLinkedBeforeStore func()
 
 	fileLinkStatMu sync.RWMutex
 	fileLinkStat   = os.Stat
@@ -141,10 +240,12 @@ var (
 	fileLinkProbeCh   chan fileLinkProbeJob
 	fileLinkProbeGen  atomic.Uint64
 
-	fileLinkRedrawMu    sync.Mutex
-	fileLinkRedrawFn    func()
-	fileLinkRedrawTimer *time.Timer
-	fileLinkRedrawDelay = 16 * time.Millisecond
+	fileLinkRedrawMu     sync.Mutex
+	fileLinkRedrawNextID uint64
+	fileLinkRedraws      = map[uint64]func(){}
+	fileLinkAppRedraws   = map[*App]*fileLinkAppRedraw{}
+	fileLinkRedrawTimer  *time.Timer
+	fileLinkRedrawDelay  = 16 * time.Millisecond
 
 	hdcIsFileDefaultPtr = reflect.ValueOf(hdcIsFileSync).Pointer()
 )
@@ -174,21 +275,84 @@ func fileLinkSetStat(fn func(string) (os.FileInfo, error)) func() {
 	}
 }
 
-// fileLinkSetRedraw registers the UI redraw callback invoked (coalesced) when
-// background file/dir/git-root probes discover a new entry.
-func fileLinkSetRedraw(fn func()) func() {
+// fileLinkRegisterRedraw registers a UI redraw callback invoked (coalesced)
+// when background file/dir/git-root probes resolve an entry, and returns an
+// idempotent unregister function.
+func fileLinkRegisterRedraw(fn func()) func() {
+	if fn == nil {
+		return func() {}
+	}
 	fileLinkRedrawMu.Lock()
-	old := fileLinkRedrawFn
-	fileLinkRedrawFn = fn
+	fileLinkRedrawNextID++
+	id := fileLinkRedrawNextID
+	fileLinkRedraws[id] = fn
 	fileLinkRedrawMu.Unlock()
+	var once sync.Once
 	return func() {
-		fileLinkRedrawMu.Lock()
-		fileLinkRedrawFn = old
-		if fileLinkRedrawTimer != nil {
-			fileLinkRedrawTimer.Stop()
-			fileLinkRedrawTimer = nil
+		once.Do(func() {
+			fileLinkRedrawMu.Lock()
+			delete(fileLinkRedraws, id)
+			if len(fileLinkRedraws) == 0 && fileLinkRedrawTimer != nil {
+				fileLinkRedrawTimer.Stop()
+				fileLinkRedrawTimer = nil
+			}
+			fileLinkRedrawMu.Unlock()
+		})
+	}
+}
+
+// fileLinkSetRedraw registers a redraw callback (for tests) and returns its
+// unregister function.
+func fileLinkSetRedraw(fn func()) func() {
+	return fileLinkRegisterRedraw(fn)
+}
+
+// fileLinkAttachRedraw registers a window's App to receive coalesced redraws
+// when background file-link probes complete. Re-attaching replaces the prior
+// registration cleanly; closing marks it closed so in-flight notifications
+// become safe no-ops.
+func (a *App) fileLinkAttachRedraw() {
+	if a == nil {
+		return
+	}
+	a.fileLinkDetachRedraw()
+	reg := &fileLinkAppRedraw{}
+	w := a.win
+	unreg := fileLinkRegisterRedraw(func() {
+		if reg.closed.Load() {
+			return
 		}
-		fileLinkRedrawMu.Unlock()
+		if w != nil && w.IsDestroyed() {
+			a.fileLinkDetachRedraw()
+			return
+		}
+		a.updateMainOnly(func() {
+			if reg.closed.Load() {
+				return
+			}
+		})
+	})
+	reg.unreg = unreg
+	fileLinkRedrawMu.Lock()
+	fileLinkAppRedraws[a] = reg
+	fileLinkRedrawMu.Unlock()
+}
+
+// fileLinkDetachRedraw unregisters a window's App from file-link redraw
+// notifications and suppresses any in-flight callback already snapshotted.
+func (a *App) fileLinkDetachRedraw() {
+	if a == nil {
+		return
+	}
+	fileLinkRedrawMu.Lock()
+	reg := fileLinkAppRedraws[a]
+	delete(fileLinkAppRedraws, a)
+	fileLinkRedrawMu.Unlock()
+	if reg != nil {
+		reg.closed.Store(true)
+		if reg.unreg != nil {
+			reg.unreg()
+		}
 	}
 }
 
@@ -204,28 +368,41 @@ func fileLinkSetRedrawDelay(d time.Duration) func() {
 	}
 }
 
+func fileLinkSnapshotRedrawsLocked() []func() {
+	if len(fileLinkRedraws) == 0 {
+		return nil
+	}
+	cbs := make([]func(), 0, len(fileLinkRedraws))
+	for _, cb := range fileLinkRedraws {
+		cbs = append(cbs, cb)
+	}
+	return cbs
+}
+
 func fileLinkNotifyDiscovered() {
 	fileLinkProbeGen.Add(1)
 	hdcResetLinkedCache()
 	fileLinkRedrawMu.Lock()
-	fn := fileLinkRedrawFn
-	delay := fileLinkRedrawDelay
-	if fn == nil {
+	if len(fileLinkRedraws) == 0 {
 		fileLinkRedrawMu.Unlock()
 		return
 	}
+	delay := fileLinkRedrawDelay
 	if delay <= 0 {
+		cbs := fileLinkSnapshotRedrawsLocked()
 		fileLinkRedrawMu.Unlock()
-		fn()
+		for _, cb := range cbs {
+			cb()
+		}
 		return
 	}
 	if fileLinkRedrawTimer == nil {
 		fileLinkRedrawTimer = time.AfterFunc(delay, func() {
 			fileLinkRedrawMu.Lock()
 			fileLinkRedrawTimer = nil
-			cb := fileLinkRedrawFn
+			cbs := fileLinkSnapshotRedrawsLocked()
 			fileLinkRedrawMu.Unlock()
-			if cb != nil {
+			for _, cb := range cbs {
 				cb()
 			}
 		})
@@ -261,19 +438,13 @@ func fileLinkProbeWorker(ch <-chan fileLinkProbeJob) {
 			hdcFileMu.Lock()
 			delete(hdcFilePending, job.path)
 			if err == nil && !fi.IsDir() {
-				if !hdcFileExist[job.path] {
+				if !hdcFileExist.has(job.path) {
 					discovered = true
 				}
-				if len(hdcFileExist) >= hdcFileExistCap {
-					hdcFileExist = map[string]bool{}
-				}
-				hdcFileExist[job.path] = true
-				delete(hdcFileMissed, job.path)
+				hdcFileExist.set(job.path, true)
+				hdcFileMissed.del(job.path)
 			} else {
-				if len(hdcFileMissed) >= hdcFileMissedCap {
-					hdcFileMissed = map[string]time.Time{}
-				}
-				hdcFileMissed[job.path] = time.Now()
+				hdcFileMissed.set(job.path, time.Now())
 			}
 			hdcFileMu.Unlock()
 			if discovered {
@@ -284,20 +455,19 @@ func fileLinkProbeWorker(ch <-chan fileLinkProbeJob) {
 			discovered := false
 			fileLinkDirMu.Lock()
 			delete(fileLinkDirPending, job.path)
+			wantAny := fileLinkDirNotifyAny[job.path]
+			delete(fileLinkDirNotifyAny, job.path)
 			if err == nil && fi.IsDir() {
-				if !fileLinkDirs[job.path] {
+				if !fileLinkDirs.has(job.path) {
 					discovered = true
 				}
-				if len(fileLinkDirs) >= fileLinkDirsCap {
-					fileLinkDirs = map[string]bool{}
-				}
-				fileLinkDirs[job.path] = true
-				delete(fileLinkDirMissed, job.path)
+				fileLinkDirs.set(job.path, true)
+				fileLinkDirMissed.del(job.path)
 			} else {
-				if len(fileLinkDirMissed) > 1024 {
-					fileLinkDirMissed = map[string]time.Time{}
+				if wantAny {
+					discovered = true
 				}
-				fileLinkDirMissed[job.path] = time.Now()
+				fileLinkDirMissed.set(job.path, time.Now())
 			}
 			fileLinkDirMu.Unlock()
 			if discovered {
@@ -308,14 +478,11 @@ func fileLinkProbeWorker(ch <-chan fileLinkProbeJob) {
 			discovered := false
 			fileLinkGitMu.Lock()
 			delete(fileLinkGitPending, job.path)
-			prev, had := fileLinkGitRoots[job.path]
+			prev, had := fileLinkGitRoots.get(job.path)
 			if root != "" && (!had || prev != root) {
 				discovered = true
 			}
-			if len(fileLinkGitRoots) > 256 {
-				fileLinkGitRoots = map[string]string{}
-			}
-			fileLinkGitRoots[job.path] = root
+			fileLinkGitRoots.set(job.path, root)
 			fileLinkGitMu.Unlock()
 			if discovered {
 				fileLinkNotifyDiscovered()
@@ -339,11 +506,11 @@ var hdcIsFile = hdcIsFileSync
 
 func hdcIsFileSync(path string) bool {
 	hdcFileMu.Lock()
-	if hdcFileExist[path] {
+	if _, ok := hdcFileExist.get(path); ok {
 		hdcFileMu.Unlock()
 		return true
 	}
-	if at, ok := hdcFileMissed[path]; ok && time.Since(at) < 5*time.Second {
+	if at, ok := hdcFileMissed.get(path); ok && time.Since(at) < 5*time.Second {
 		hdcFileMu.Unlock()
 		return false
 	}
@@ -351,20 +518,21 @@ func hdcIsFileSync(path string) bool {
 
 	fi, err := fileLinkStatCall(path)
 
+	discovered := false
 	hdcFileMu.Lock()
 	if err == nil && !fi.IsDir() {
-		if len(hdcFileExist) >= hdcFileExistCap {
-			hdcFileExist = map[string]bool{}
+		if !hdcFileExist.has(path) {
+			discovered = true
 		}
-		hdcFileExist[path] = true
-		delete(hdcFileMissed, path)
+		hdcFileExist.set(path, true)
+		hdcFileMissed.del(path)
 		hdcFileMu.Unlock()
+		if discovered {
+			fileLinkNotifyDiscovered()
+		}
 		return true
 	}
-	if len(hdcFileMissed) >= hdcFileMissedCap {
-		hdcFileMissed = map[string]time.Time{}
-	}
-	hdcFileMissed[path] = time.Now()
+	hdcFileMissed.set(path, time.Now())
 	hdcFileMu.Unlock()
 	return false
 }
@@ -378,11 +546,11 @@ func hdcIsFileCached(path string) bool {
 		return hdcIsFile(path)
 	}
 	hdcFileMu.Lock()
-	if hdcFileExist[path] {
+	if _, ok := hdcFileExist.get(path); ok {
 		hdcFileMu.Unlock()
 		return true
 	}
-	if at, ok := hdcFileMissed[path]; ok && time.Since(at) < 5*time.Second {
+	if at, ok := hdcFileMissed.get(path); ok && time.Since(at) < 5*time.Second {
 		hdcFileMu.Unlock()
 		return false
 	}
@@ -444,13 +612,19 @@ func hdcReplyLinkedIn(text string, dirs []string, home string) string {
 	if ok && (!e.missed || time.Since(e.at) < 5*time.Second) {
 		return e.out
 	}
+	gen := fileLinkProbeGen.Load()
 	out, missed := hdcLinkFilePathsInCached(text, dirs, home)
-	hdcLinkedMu.Lock()
-	if len(hdcLinked) >= 512 {
-		hdcLinkedPrev = hdcLinked
-		hdcLinked = make(map[hdcReplyLinkKey]hdcLinkedText, 64)
+	if fn := hdcReplyLinkedBeforeStore; fn != nil {
+		fn()
 	}
-	hdcLinked[key] = hdcLinkedText{out, missed, time.Now()}
+	hdcLinkedMu.Lock()
+	if fileLinkProbeGen.Load() == gen {
+		if len(hdcLinked) >= 512 {
+			hdcLinkedPrev = hdcLinked
+			hdcLinked = make(map[hdcReplyLinkKey]hdcLinkedText, 64)
+		}
+		hdcLinked[key] = hdcLinkedText{out, missed, time.Now()}
+	}
 	hdcLinkedMu.Unlock()
 	return out
 }

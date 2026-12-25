@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -437,5 +438,152 @@ func TestLeadLinksSyncStatReleasesMutexes(t *testing.T) {
 	close(release2)
 	for range 2 {
 		<-done2
+	}
+}
+
+// Scenario 2 (directory): while a background dir probe is blocked in os.Stat,
+// a synchronous fileLinkIsDirSync confirmation must still invalidate caches and
+// notify redraw even though the worker later sees the directory already cached.
+func TestFileLinkDirSyncConfirmationRaceWithPendingProbe(t *testing.T) {
+	fileLinkResetAllCaches()
+	t.Cleanup(fileLinkResetAllCaches)
+
+	exports := filepath.Join(t.TempDir(), "exports")
+	if err := os.MkdirAll(exports, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var calls atomic.Int32
+	workerEntered := make(chan struct{}, 1)
+	workerRelease := make(chan struct{})
+	restoreStat := fileLinkSetStat(func(p string) (os.FileInfo, error) {
+		if p == exports && calls.Add(1) == 1 {
+			workerEntered <- struct{}{}
+			<-workerRelease
+		}
+		return os.Stat(p)
+	})
+	t.Cleanup(func() {
+		select {
+		case <-workerRelease:
+		default:
+			close(workerRelease)
+		}
+		restoreStat()
+	})
+
+	restoreDelay := fileLinkSetRedrawDelay(0)
+	t.Cleanup(restoreDelay)
+
+	redrawCh := make(chan struct{}, 4)
+	restoreRedraw := fileLinkRegisterRedraw(func() {
+		select {
+		case redrawCh <- struct{}{}:
+		default:
+		}
+	})
+	t.Cleanup(restoreRedraw)
+
+	if got := fileLinkFolderCached(exports, ""); got != "" {
+		t.Fatalf("cold fileLinkFolderCached = %q, want empty", got)
+	}
+
+	select {
+	case <-workerEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for background dir worker to start probing")
+	}
+
+	// Synchronous confirmation beats the in-flight worker.
+	if !fileLinkIsDir(exports) {
+		t.Fatalf("fileLinkIsDir(%q) = false, want true", exports)
+	}
+
+	close(workerRelease)
+
+	select {
+	case <-redrawCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected redraw notification when fileLinkIsDirSync beat in-flight probe")
+	}
+
+	if got := fileLinkFolderCached(exports, ""); got != exports {
+		t.Fatalf("after sync confirmation, fileLinkFolderCached = %q, want %q", got, exports)
+	}
+}
+
+// Scenario 2 (Git root): while a background git-root probe is blocked in os.Stat,
+// a synchronous fileLinkGitRootSync confirmation must still invalidate caches and
+// notify redraw even though the worker later sees the git root already cached.
+func TestFileLinkGitRootSyncConfirmationRaceWithPendingProbe(t *testing.T) {
+	fileLinkResetAllCaches()
+	t.Cleanup(fileLinkResetAllCaches)
+
+	repo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sub := filepath.Join(repo, "packages", "app")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	subGit := filepath.Join(sub, ".git")
+
+	var calls atomic.Int32
+	workerEntered := make(chan struct{}, 1)
+	workerRelease := make(chan struct{})
+	restoreStat := fileLinkSetStat(func(p string) (os.FileInfo, error) {
+		if p == subGit && calls.Add(1) == 1 {
+			workerEntered <- struct{}{}
+			<-workerRelease
+		}
+		return os.Stat(p)
+	})
+	t.Cleanup(func() {
+		select {
+		case <-workerRelease:
+		default:
+			close(workerRelease)
+		}
+		restoreStat()
+	})
+
+	restoreDelay := fileLinkSetRedrawDelay(0)
+	t.Cleanup(restoreDelay)
+
+	redrawCh := make(chan struct{}, 4)
+	restoreRedraw := fileLinkRegisterRedraw(func() {
+		select {
+		case redrawCh <- struct{}{}:
+		default:
+		}
+	})
+	t.Cleanup(restoreRedraw)
+
+	if dirs := fileLinkPlacesCached(sub, nil); len(dirs) != 1 || dirs[0] != sub {
+		t.Fatalf("cold fileLinkPlacesCached = %q, want [%s]", dirs, sub)
+	}
+
+	select {
+	case <-workerEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for background git-root worker to start probing")
+	}
+
+	// Synchronous confirmation beats the in-flight worker.
+	if got := fileLinkGitRoot(sub); got != repo {
+		t.Fatalf("fileLinkGitRoot(%q) = %q, want %q", sub, got, repo)
+	}
+
+	close(workerRelease)
+
+	select {
+	case <-redrawCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected redraw notification when fileLinkGitRootSync beat in-flight probe")
+	}
+
+	if dirs := fileLinkPlacesCached(sub, nil); len(dirs) != 2 || dirs[1] != repo {
+		t.Fatalf("after sync confirmation, fileLinkPlacesCached = %q, want [%s %s]", dirs, sub, repo)
 	}
 }

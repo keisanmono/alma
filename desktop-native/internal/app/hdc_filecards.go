@@ -86,9 +86,10 @@ type hdcReplyFilesKey struct {
 }
 
 var (
-	hdcCardsMu   sync.Mutex
-	hdcCardsM    = map[hdcReplyFilesKey]hdcCardsE{}
-	hdcCardsPrev = map[hdcReplyFilesKey]hdcCardsE{}
+	hdcCardsMu               sync.Mutex
+	hdcCardsM                = map[hdcReplyFilesKey]hdcCardsE{}
+	hdcCardsPrev             = map[hdcReplyFilesKey]hdcCardsE{}
+	hdcReplyFilesBeforeStore func()
 )
 
 func hdcResetFileCardsCache() {
@@ -121,18 +122,24 @@ func hdcReplyFiles(text, cwd, home string) []string {
 	if ok && (len(e.files) > 0 || time.Since(e.at) < 5*time.Second) {
 		return e.files
 	}
+	gen := fileLinkProbeGen.Load()
 	var files []string
 	for _, abs := range outReplyLinksCached(text, cwd, home) {
 		if hdcDeliverable(abs, cwd) {
 			files = append(files, abs)
 		}
 	}
-	hdcCardsMu.Lock()
-	if len(hdcCardsM) >= 512 {
-		hdcCardsPrev = hdcCardsM
-		hdcCardsM = make(map[hdcReplyFilesKey]hdcCardsE, 64)
+	if fn := hdcReplyFilesBeforeStore; fn != nil {
+		fn()
 	}
-	hdcCardsM[key] = hdcCardsE{files, time.Now()}
+	hdcCardsMu.Lock()
+	if fileLinkProbeGen.Load() == gen {
+		if len(hdcCardsM) >= 512 {
+			hdcCardsPrev = hdcCardsM
+			hdcCardsM = make(map[hdcReplyFilesKey]hdcCardsE, 64)
+		}
+		hdcCardsM[key] = hdcCardsE{files, time.Now()}
+	}
 	hdcCardsMu.Unlock()
 	return files
 }

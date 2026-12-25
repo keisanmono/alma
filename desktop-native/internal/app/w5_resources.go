@@ -248,7 +248,12 @@ func (a *App) w5FileActsOf(c *ui.Context, path, ws string) w5FileActs {
 			}
 		}
 	}
-	localDir := !inTreeDir && !inTreeFile && !a.artWorkspaceIsRemote(s) && fileLinkIsDirCached(path)
+	dirState := fileLinkStateFalse
+	if !inTreeDir && !inTreeFile && !a.artWorkspaceIsRemote(s) {
+		dirState = fileLinkIsDirState(path)
+	}
+	localDir := dirState == fileLinkStateTrue
+	localDirUnknown := dirState == fileLinkStateUnknown
 	isDir := inTreeDir || localDir
 	openExternally := func() {
 		if mygo.App.IsReady() {
@@ -256,19 +261,19 @@ func (a *App) w5FileActsOf(c *ui.Context, path, ws string) w5FileActs {
 		}
 	}
 	downloadFile := func() { a.webDownloadPath(a.rcSide(), path) }
-	canReview := !localDir && (ws != "" || (c1ArtIsAbs(path) && !hdcRunsWhenOpened(path)))
+	canReview := !localDir && !localDirUnknown && (ws != "" || (c1ArtIsAbs(path) && !hdcRunsWhenOpened(path)))
 	openInSidebar := func() { a.w5ReviewInSidebar(path, rel, inWs, isDir) }
 	onOpen := openExternally
-	if webFileUI && !isDir {
+	if webFileUI && !isDir && !localDirUnknown {
 		onOpen = downloadFile
-	} else if localDir && hdcRunsWhenOpened(path) {
+	} else if (localDir || (localDirUnknown && artIsBundleExt(path))) && hdcRunsWhenOpened(path) {
 		onOpen = func() {
 			if mygo.App.IsReady() {
 				a.rcReveal(path)
 			}
 		}
 	}
-	if !canReview && !isDir {
+	if !canReview && !isDir && !localDirUnknown {
 		// A chat with no folder has no Files tab, but its Outputs tab
 		// previews what it made: the card opened the default app instead
 		// (Discord: Lifesign). Looked up on the click, not every frame.
@@ -300,7 +305,7 @@ func (a *App) w5FileActsOf(c *ui.Context, path, ws string) w5FileActs {
 			openInSidebar()
 		}
 		if webFileUI {
-			if !isDir && mn.Item(webDownloadLabel()).Chosen() {
+			if !isDir && !localDirUnknown && mn.Item(webDownloadLabel()).Chosen() {
 				downloadFile()
 			}
 		} else {

@@ -227,11 +227,6 @@ func TestDirAndAppBundleEntryPoints(t *testing.T) {
 	}
 
 	// 3. srcIsExternalLocalDir & srcOpenInSidebar.
-	// srcIsExternalLocalDir is non-blocking on cold paths; poll briefly for plainDir's background probe.
-	deadline := time.Now().Add(time.Second)
-	for !a.srcIsExternalLocalDir(plainDir) && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
 	if !a.srcIsExternalLocalDir(appBundle) || !a.srcIsExternalLocalDir(plainDir) {
 		t.Fatalf("external dirs must report srcIsExternalLocalDir=true")
 	}
@@ -353,5 +348,159 @@ func TestSSHRemoteWorkspaceDoesNotMisclassifyLocalDirs(t *testing.T) {
 	s.wsRemoteHostID = ""
 	if a.artPathIsDir(s, "config") {
 		t.Fatalf("artPathIsDir(config) = true when tree explicitly lists it as file")
+	}
+}
+
+// Scenario 3: cold-cache and post-probe semantics for srcIsExternalLocalDir and
+// w5FileActsOf across external local dirs, .app bundles, normal external files,
+// in-workspace files/dirs, and SSH/remote workspaces without time.Sleep polling.
+func TestColdCacheExternalDirAndFileSemantics(t *testing.T) {
+	fileLinkResetAllCaches()
+	t.Cleanup(fileLinkResetAllCaches)
+	t.Setenv("ALMA_NATIVE_PREFS", filepath.Join(t.TempDir(), "ui-prefs.json"))
+	i18n.SetLanguage("en")
+	t.Cleanup(func() { i18n.SetLanguage("en") })
+
+	root := t.TempDir()
+	ws := filepath.Join(root, "ws")
+	wsSub := filepath.Join(ws, "src")
+	wsFile := filepath.Join(wsSub, "index.go")
+	extDir := filepath.Join(root, "exports")
+	extBundle := filepath.Join(root, "TailRemote.app")
+	extFile := filepath.Join(root, "notes.md")
+	for _, d := range []string{ws, wsSub, extDir, extBundle} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, f := range []string{wsFile, extFile} {
+		if err := os.WriteFile(f, []byte("hello"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	statGate := make(chan struct{})
+	var statCalls atomic.Int32
+	restoreStat := fileLinkSetStat(func(p string) (os.FileInfo, error) {
+		statCalls.Add(1)
+		<-statGate
+		return os.Stat(p)
+	})
+	t.Cleanup(func() {
+		select {
+		case <-statGate:
+		default:
+			close(statGate)
+		}
+		restoreStat()
+	})
+
+	restoreDelay := fileLinkSetRedrawDelay(0)
+	t.Cleanup(restoreDelay)
+	redrawCh := make(chan struct{}, 16)
+	restoreRedraw := fileLinkRegisterRedraw(func() {
+		select {
+		case redrawCh <- struct{}{}:
+		default:
+		}
+	})
+	t.Cleanup(restoreRedraw)
+
+	a := New()
+	s := a.artS()
+	s.wsID, s.wsPath = "ws1", ws
+	s.files.tree = []*api.ArtFileNode{
+		{
+			Name: "src",
+			Path: "src",
+			Type: "directory",
+			Children: []*api.ArtFileNode{
+				{Name: "index.go", Path: "src/index.go", Type: "file"},
+			},
+		},
+	}
+
+	// 1. In-workspace file & dir resolve immediately on cold cache with zero stat calls.
+	if a.srcIsExternalLocalDir(ws) || a.srcIsExternalLocalDir(wsSub) || a.srcIsExternalLocalDir(wsFile) {
+		t.Fatal("in-workspace root/dir/file must report srcIsExternalLocalDir=false on cold cache")
+	}
+	wsFileAct := a.w5FileActsOf(nil, wsFile, ws)
+	if wsFileAct.isDir || wsFileAct.arrow == nil {
+		t.Fatalf("in-workspace file cold acts: isDir=%v arrow=%v, want isDir=false arrow!=nil", wsFileAct.isDir, wsFileAct.arrow != nil)
+	}
+	wsDirAct := a.w5FileActsOf(nil, wsSub, ws)
+	if !wsDirAct.isDir || wsDirAct.arrow == nil {
+		t.Fatalf("in-workspace dir cold acts: isDir=%v arrow=%v, want isDir=true arrow!=nil", wsDirAct.isDir, wsDirAct.arrow != nil)
+	}
+	if n := statCalls.Load(); n != 0 {
+		t.Fatalf("in-workspace paths triggered %d stat calls, want 0", n)
+	}
+
+	// 2. Cold cache for external local dir & .app bundle must NOT misclassify as previewable files.
+	if !a.srcIsExternalLocalDir(extDir) {
+		t.Fatal("cold cache: extDir must report srcIsExternalLocalDir=true (do not show Preview in Artifacts Sidebar)")
+	}
+	if !a.srcIsExternalLocalDir(extBundle) {
+		t.Fatal("cold cache: extBundle must report srcIsExternalLocalDir=true")
+	}
+	extDirCold := a.w5FileActsOf(nil, extDir, ws)
+	if extDirCold.arrow != nil {
+		t.Fatal("cold cache: extDir w5FileActsOf must not expose sidebar preview arrow")
+	}
+	extBundleCold := a.w5FileActsOf(nil, extBundle, ws)
+	if extBundleCold.arrow != nil {
+		t.Fatal("cold cache: extBundle w5FileActsOf must not expose sidebar preview arrow")
+	}
+
+	// 3. Cold cache for normal external file conservatively withholds preview until probe completes.
+	if !a.srcIsExternalLocalDir(extFile) {
+		t.Fatal("cold cache: untracked extFile should conservatively withhold sidebar preview until probed")
+	}
+	extFileCold := a.w5FileActsOf(nil, extFile, ws)
+	if extFileCold.arrow != nil {
+		t.Fatal("cold cache: untracked extFile should withhold sidebar preview arrow until probed")
+	}
+
+	// Release probes and wait deterministically for all 3 external paths to resolve & trigger redraws.
+	close(statGate)
+	for range 3 {
+		select {
+		case <-redrawCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for background dir probes to resolve and notify redraw")
+		}
+	}
+
+	// 4. Post-probe: external dir stays non-previewable dir, external file becomes previewable file.
+	if !a.srcIsExternalLocalDir(extDir) || !a.srcIsExternalLocalDir(extBundle) {
+		t.Fatal("post-probe: extDir and extBundle must remain srcIsExternalLocalDir=true")
+	}
+	extDirWarm := a.w5FileActsOf(nil, extDir, ws)
+	if !extDirWarm.isDir || extDirWarm.arrow != nil {
+		t.Fatalf("post-probe extDir acts: isDir=%v arrow=%v, want isDir=true arrow=nil", extDirWarm.isDir, extDirWarm.arrow != nil)
+	}
+	if a.srcIsExternalLocalDir(extFile) {
+		t.Fatal("post-probe: normal external file must report srcIsExternalLocalDir=false")
+	}
+	extFileWarm := a.w5FileActsOf(nil, extFile, ws)
+	if extFileWarm.isDir || extFileWarm.arrow == nil {
+		t.Fatalf("post-probe extFile acts: isDir=%v arrow=%v, want isDir=false arrow!=nil", extFileWarm.isDir, extFileWarm.arrow != nil)
+	}
+
+	// 5. SSH/remote workspace semantics: never misclassifies local dirs and never probes local disk.
+	fileLinkResetAllCaches()
+	remoteApp := New()
+	rs := remoteApp.artS()
+	rs.wsID, rs.wsPath, rs.wsRemoteHostID = "ws-ssh", root, "ssh-host-1"
+	beforeRemoteStats := statCalls.Load()
+	if remoteApp.srcIsExternalLocalDir(extDir) {
+		t.Fatal("SSH remote workspace: srcIsExternalLocalDir must return false even on cold cache")
+	}
+	remoteAct := remoteApp.w5FileActsOf(nil, extDir, root)
+	if remoteAct.isDir || remoteAct.arrow == nil {
+		t.Fatalf("SSH remote workspace: w5FileActsOf(extDir) isDir=%v arrow=%v, want isDir=false arrow!=nil", remoteAct.isDir, remoteAct.arrow != nil)
+	}
+	if statCalls.Load() != beforeRemoteStats {
+		t.Fatal("SSH remote workspace triggered local stat probe")
 	}
 }

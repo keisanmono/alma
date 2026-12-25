@@ -308,8 +308,8 @@ func New() *App {
 // Attach binds the window the app draws into.
 func (a *App) Attach(w *mygo.Window) {
 	a.win = w
-	if a.rc.parent == nil && !a.nwExtra() {
-		fileLinkSetRedraw(func() { a.updateMainOnly(func() {}) })
+	if a.rc.parent == nil {
+		a.fileLinkAttachRedraw()
 	}
 	// Start the UI stall watchdog in all modes (including client-only, where
 	// fa6PowerStart never runs because there is no local backend).
@@ -321,6 +321,7 @@ func (a *App) SetBackendError(err error) { a.backendErr = err.Error() }
 
 // Close stops background work.
 func (a *App) Close() {
+	a.fileLinkDetachRedraw()
 	if a.rc.parent == nil {
 		a.ux7Flush() // deletes still waiting out their Undo (ux7_undo.go)
 	}

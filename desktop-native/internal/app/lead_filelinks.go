@@ -55,7 +55,13 @@ func fileLinkRooted(p string) bool {
 	return fileLinkHomeRel(p) || filepath.IsAbs(p) || strings.HasPrefix(p, "/") || fileLinkDrive(p)
 }
 
-const fileLinkDirsCap = 4096
+type fileLinkProbeState uint8
+
+const (
+	fileLinkStateUnknown fileLinkProbeState = iota
+	fileLinkStateTrue
+	fileLinkStateFalse
+)
 
 // fileLinkIsDir reports whether path is a folder here, asked as hdcIsFile
 // asks for a file (tests replace it).
@@ -63,11 +69,11 @@ var fileLinkIsDir = fileLinkIsDirSync
 
 func fileLinkIsDirSync(path string) bool {
 	fileLinkDirMu.Lock()
-	if fileLinkDirs[path] {
+	if _, ok := fileLinkDirs.get(path); ok {
 		fileLinkDirMu.Unlock()
 		return true
 	}
-	if at, ok := fileLinkDirMissed[path]; ok && time.Since(at) < 5*time.Second {
+	if at, ok := fileLinkDirMissed.get(path); ok && time.Since(at) < 5*time.Second {
 		fileLinkDirMu.Unlock()
 		return false
 	}
@@ -75,22 +81,69 @@ func fileLinkIsDirSync(path string) bool {
 
 	fi, err := fileLinkStatCall(path)
 
+	discovered := false
 	fileLinkDirMu.Lock()
+	wantAny := fileLinkDirNotifyAny[path]
+	delete(fileLinkDirNotifyAny, path)
 	if err == nil && fi.IsDir() {
-		if len(fileLinkDirs) >= fileLinkDirsCap {
-			fileLinkDirs = map[string]bool{}
+		if !fileLinkDirs.has(path) {
+			discovered = true
 		}
-		fileLinkDirs[path] = true
-		delete(fileLinkDirMissed, path)
+		fileLinkDirs.set(path, true)
+		fileLinkDirMissed.del(path)
 		fileLinkDirMu.Unlock()
+		if discovered {
+			fileLinkNotifyDiscovered()
+		}
 		return true
 	}
-	if len(fileLinkDirMissed) > 1024 {
-		fileLinkDirMissed = map[string]time.Time{}
+	if wantAny {
+		discovered = true
 	}
-	fileLinkDirMissed[path] = time.Now()
+	fileLinkDirMissed.set(path, time.Now())
 	fileLinkDirMu.Unlock()
+	if discovered {
+		fileLinkNotifyDiscovered()
+	}
 	return false
+}
+
+// fileLinkIsDirState reports whether path is known to be a folder, known not
+// to be a folder, or unknown (cold cache / probe pending) without blocking on
+// disk I/O. When unknown, it enqueues a deduplicated background probe that
+// triggers a redraw regardless of whether the path resolves to a dir or file.
+// Test overrides of fileLinkIsDir are preserved synchronously.
+func fileLinkIsDirState(path string) fileLinkProbeState {
+	if reflect.ValueOf(fileLinkIsDir).Pointer() != fileLinkIsDirDefaultPtr {
+		if fileLinkIsDir(path) {
+			return fileLinkStateTrue
+		}
+		return fileLinkStateFalse
+	}
+	fileLinkDirMu.Lock()
+	if _, ok := fileLinkDirs.get(path); ok {
+		fileLinkDirMu.Unlock()
+		return fileLinkStateTrue
+	}
+	if at, ok := fileLinkDirMissed.get(path); ok && time.Since(at) < 5*time.Second {
+		fileLinkDirMu.Unlock()
+		return fileLinkStateFalse
+	}
+	fileLinkDirNotifyAny[path] = true
+	if fileLinkDirPending[path] {
+		fileLinkDirMu.Unlock()
+		return fileLinkStateUnknown
+	}
+	fileLinkDirPending[path] = true
+	fileLinkDirMu.Unlock()
+
+	if !fileLinkProbeEnqueue(fileLinkProbeJob{kind: fileLinkProbeDir, path: path}) {
+		fileLinkDirMu.Lock()
+		delete(fileLinkDirPending, path)
+		delete(fileLinkDirNotifyAny, path)
+		fileLinkDirMu.Unlock()
+	}
+	return fileLinkStateUnknown
 }
 
 // fileLinkIsDirCached reports whether path is known to be a folder without
@@ -102,11 +155,11 @@ func fileLinkIsDirCached(path string) bool {
 		return fileLinkIsDir(path)
 	}
 	fileLinkDirMu.Lock()
-	if fileLinkDirs[path] {
+	if _, ok := fileLinkDirs.get(path); ok {
 		fileLinkDirMu.Unlock()
 		return true
 	}
-	if at, ok := fileLinkDirMissed[path]; ok && time.Since(at) < 5*time.Second {
+	if at, ok := fileLinkDirMissed.get(path); ok && time.Since(at) < 5*time.Second {
 		fileLinkDirMu.Unlock()
 		return false
 	}
@@ -127,9 +180,10 @@ func fileLinkIsDirCached(path string) bool {
 
 var (
 	fileLinkDirMu           sync.Mutex
-	fileLinkDirs            = map[string]bool{}
-	fileLinkDirMissed       = map[string]time.Time{}
+	fileLinkDirs            = newFileLinkBoundedCache[bool](fileLinkDirsCap)
+	fileLinkDirMissed       = newFileLinkBoundedCache[time.Time](fileLinkDirMissedCap)
 	fileLinkDirPending      = map[string]bool{}
+	fileLinkDirNotifyAny    = map[string]bool{}
 	fileLinkIsDirDefaultPtr = reflect.ValueOf(fileLinkIsDirSync).Pointer()
 )
 
@@ -208,7 +262,7 @@ func fileLinkPlacesWith(own string, more []string, gitRoot func(string) string) 
 
 var (
 	fileLinkGitMu             sync.Mutex
-	fileLinkGitRoots          = map[string]string{}
+	fileLinkGitRoots          = newFileLinkBoundedCache[string](fileLinkGitRootsCap)
 	fileLinkGitPending        = map[string]bool{}
 	fileLinkGitRootDefaultPtr = reflect.ValueOf(fileLinkGitRootSync).Pointer()
 )
@@ -240,7 +294,7 @@ func fileLinkGitRootSync(dir string) string {
 		return ""
 	}
 	fileLinkGitMu.Lock()
-	if r, ok := fileLinkGitRoots[dir]; ok {
+	if r, ok := fileLinkGitRoots.get(dir); ok {
 		fileLinkGitMu.Unlock()
 		return r
 	}
@@ -248,12 +302,17 @@ func fileLinkGitRootSync(dir string) string {
 
 	root := fileLinkFindGitRootUncached(dir)
 
+	discovered := false
 	fileLinkGitMu.Lock()
-	if len(fileLinkGitRoots) > 256 {
-		fileLinkGitRoots = map[string]string{}
+	prev, had := fileLinkGitRoots.get(dir)
+	if root != "" && (!had || prev != root) {
+		discovered = true
 	}
-	fileLinkGitRoots[dir] = root
+	fileLinkGitRoots.set(dir, root)
 	fileLinkGitMu.Unlock()
+	if discovered {
+		fileLinkNotifyDiscovered()
+	}
 	return root
 }
 
@@ -268,7 +327,7 @@ func fileLinkGitRootCached(dir string) string {
 		return fileLinkGitRoot(dir)
 	}
 	fileLinkGitMu.Lock()
-	if r, ok := fileLinkGitRoots[dir]; ok {
+	if r, ok := fileLinkGitRoots.get(dir); ok {
 		fileLinkGitMu.Unlock()
 		return r
 	}
