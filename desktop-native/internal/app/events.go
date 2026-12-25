@@ -59,6 +59,7 @@ func (a *App) handleEvent(ev api.Event) {
 		}
 		a.msgSubApplySnapshot(d.Subagents)
 		a.sb.gtdRev++
+		a.sbStatusTouch()
 
 	case "thread_generating":
 		var d struct {
@@ -74,6 +75,7 @@ func (a *App) handleEvent(ev api.Event) {
 			a.generating[d.ID] = true
 			if !was {
 				a.sb.gtdRev++
+				a.sbStatusTouch()
 			}
 			if d.Reason != "reset" {
 				a.bumpThreadActivity(d.ID, ev.Timestamp)
@@ -97,6 +99,7 @@ func (a *App) handleEvent(ev api.Event) {
 			delete(ux50Since, d.ID)
 			if was {
 				a.sb.gtdRev++
+				a.sbStatusTouch()
 			}
 			// A real turn transition (postmortem/012): never on a reset sync.
 			if was && d.Reason != "reset" {
@@ -706,6 +709,7 @@ func (a *App) sendTo(threadID, text string) {
 			a.generating = map[string]bool{}
 		}
 		a.generating[threadID] = true
+		a.sbStatusTouch()
 		ts.lastStreamAt = time.Now()
 	}
 	go func() {
@@ -717,6 +721,7 @@ func (a *App) sendTo(threadID, text string) {
 				a.removeMessages(ts, []string{oid}, "rollback")
 				if !generating {
 					delete(a.generating, threadID)
+					a.sbStatusTouch()
 				}
 				// Graceful degradation: never drop the user's words on a blip.
 				if threadID != "" && strings.TrimSpace(a.draft[threadID]) == "" {

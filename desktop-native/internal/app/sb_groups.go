@@ -266,6 +266,7 @@ func (a *App) sbBuildSimpleFlatItems(flat []lgFlatRow) []sbSimpleItem {
 // sbBuildSimpleFlatItemsTo is sbBuildSimpleFlatItems writing into dst's
 // array when it is big enough (see sbExpandTreeTo).
 func (a *App) sbBuildSimpleFlatItemsTo(dst []sbSimpleItem, flat []lgFlatRow) []sbSimpleItem {
+	a.sb.simpleItemsCalls++
 	hasAny := false
 	for _, fr := range flat {
 		if fr.kind == lgFlatThread && sbGroupOf(a.sbThread(fr.rowIdx)) != nil {

@@ -1192,6 +1192,7 @@ func (a *App) cmpSend(key, typ, text string, atts []*cmpAtt, onErr func(error)) 
 			a.generating = map[string]bool{}
 		}
 		a.generating[key] = true
+		a.sbStatusTouch()
 		ts.lastStreamAt = time.Now()
 	}
 	go func() {
@@ -1201,6 +1202,7 @@ func (a *App) cmpSend(key, typ, text string, atts []*cmpAtt, onErr func(error)) 
 				a.removeMessages(ts, []string{oid}, "rollback")
 				if !wasGenerating && typ == "generate_response" {
 					delete(a.generating, key)
+					a.sbStatusTouch()
 				}
 				if onErr != nil {
 					onErr(err)

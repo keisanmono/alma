@@ -85,6 +85,7 @@ func (a *App) msgPending() *msgPendState {
 		ctx, cancel := context.WithCancel(a.ctx)
 		s.client, s.cancel = cl, cancel
 		s.approvals, s.questions = nil, nil
+		a.sbStatusTouch()
 		go cl.WatchHandoff(ctx, api.HandoffApprovalsWS, func() {
 			a.cgLoad(cl) // chat_grants.go
 			list, err := cl.HandoffApprovals(ctx)

@@ -49,6 +49,7 @@ func TestSbRowBufReuse(t *testing.T) {
 		a.threads[i] = makeGroupedThread(a.threads[i].ID, a.threads[i].Title, grp)
 		a.threads[i].UpdatedAt, a.threads[i].CreatedAt = a.threads[0].UpdatedAt, a.threads[0].CreatedAt
 	}
+	a.sbTouch()
 	check("grouped")
 	a.sb.collapsedGroups["g1"] = true
 	check("folded")

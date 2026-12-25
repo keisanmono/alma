@@ -540,10 +540,15 @@ func (a *App) fetchThreads() {
 			a.rsApplyReadAt(live) // rs_readsync.go
 			a.rcRoot().updRestoreStep()
 			if !a.genSnapSeen {
+				genChanged := false
 				for _, t := range ts {
 					if t.IsGenerating {
 						a.generating[t.ID] = true
+						genChanged = true
 					}
+				}
+				if genChanged {
+					a.sbStatusTouch()
 				}
 			}
 		})
@@ -1138,6 +1143,7 @@ func (a *App) removeThread(id string) {
 	delete(a.states, id)
 	a.pruneThreadCaches(id, ts)
 	delete(a.generating, id)
+	a.sbStatusTouch()
 	a.ux34OnRemoveThread(id)
 	if a.current == id {
 		a.current = ""

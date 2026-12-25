@@ -645,6 +645,7 @@ func firstLineTrimmed(s string) string {
 // lgNestIndex scans all Legion ops against rows and maps Alma commanders,
 // Herdr-commanded Alma member anchors, and every claimed Alma thread ID.
 func (a *App) lgNestIndex(rows []int) *lgNestIdx {
+	a.sb.lgNestIdxCalls++
 	h := a.leadHub()
 	if len(h.legionOps) == 0 || len(rows) == 0 {
 		return nil
@@ -749,6 +750,17 @@ func (a *App) sbExpandTree(rows []int, keepCurrent bool, recordLeadNest bool) []
 // enough: the sidebar rebuilds its rows every frame, and a fresh slice of
 // 3,000 chats was a quarter of a megabyte a frame to collect.
 func (a *App) sbExpandTreeTo(dst []lgFlatRow, rows []int, keepCurrent bool, recordLeadNest bool) []lgFlatRow {
+	var idx *lgNestIdx
+	if len(rows) > 0 {
+		idx = a.lgNestIndex(rows)
+	}
+	return a.sbExpandTreeToWith(dst, rows, keepCurrent, recordLeadNest, idx)
+}
+
+// sbExpandTreeToWith is sbExpandTreeTo reusing a precomputed *lgNestIdx so
+// callers that already indexed Legion ops (e.g. inboxSplitWith) do not run
+// lgNestIndex a second time.
+func (a *App) sbExpandTreeToWith(dst []lgFlatRow, rows []int, keepCurrent bool, recordLeadNest bool, idx *lgNestIdx) []lgFlatRow {
 	h := a.leadHub()
 	n := &h.nest
 	if recordLeadNest {
@@ -765,7 +777,6 @@ func (a *App) sbExpandTreeTo(dst []lgFlatRow, rows []int, keepCurrent bool, reco
 	if len(rows) == 0 {
 		return nil
 	}
-	idx := a.lgNestIndex(rows)
 	parent := a.sbNestParents()
 	if idx == nil {
 		// Fast path: no Legion ops in rows — preserve exact existing lead/fork nesting.
