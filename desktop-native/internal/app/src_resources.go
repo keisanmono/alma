@@ -899,9 +899,12 @@ func srcMenuAction(c *ui.Context, p *theme.Palette, key string, icon *ui.SVG, la
 // srcIsExternalLocalDir reports whether path is a directory on this computer
 // that is not in the active workspace's file tree (e.g. /Applications/Foo.app
 // or an external/ignored folder), so the sidebar cannot preview or reveal it.
+// On a cold cache for an untracked local path, it conservatively returns true
+// until the background probe confirms whether the path is a regular file, so
+// external directories are never misclassified as previewable files.
 func (a *App) srcIsExternalLocalDir(path string) bool {
 	s := a.artS()
-	if a.artWorkspaceIsRemote(s) || !fileLinkIsDir(path) {
+	if a.artWorkspaceIsRemote(s) {
 		return false
 	}
 	if rel, inWs := x1WorkspaceRel(path, s.wsPath); inWs {
@@ -912,7 +915,7 @@ func (a *App) srcIsExternalLocalDir(path string) bool {
 			return false
 		}
 	}
-	return true
+	return fileLinkIsDirState(path) != fileLinkStateFalse
 }
 
 // srcOpenInSidebar is the panel's openInSidebar: a workspace file opens by

@@ -263,7 +263,7 @@ func (a *App) hdcChangedCard(c *ui.Context, p *theme.Palette, ps *hdcPaneSt, id 
 			dir, base := filepath.Split(rel)
 			abs := ""
 			if local {
-				if x := hdcResolvePath(f.path, cwd, home); x != "" && hdcIsFile(x) {
+				if x := hdcResolvePath(f.path, cwd, home); x != "" && hdcIsFileCached(x) {
 					abs = x
 				}
 			}

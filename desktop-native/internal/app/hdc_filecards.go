@@ -86,10 +86,18 @@ type hdcReplyFilesKey struct {
 }
 
 var (
-	hdcCardsMu   sync.Mutex
-	hdcCardsM    = map[hdcReplyFilesKey]hdcCardsE{}
-	hdcCardsPrev = map[hdcReplyFilesKey]hdcCardsE{}
+	hdcCardsMu               sync.Mutex
+	hdcCardsM                = map[hdcReplyFilesKey]hdcCardsE{}
+	hdcCardsPrev             = map[hdcReplyFilesKey]hdcCardsE{}
+	hdcReplyFilesBeforeStore func()
 )
+
+func hdcResetFileCardsCache() {
+	hdcCardsMu.Lock()
+	hdcCardsM = map[hdcReplyFilesKey]hdcCardsE{}
+	hdcCardsPrev = map[hdcReplyFilesKey]hdcCardsE{}
+	hdcCardsMu.Unlock()
+}
 
 // hdcReplyFiles is the files a reply in cwd hands over. Kept per reply; a
 // reply that names none is read again after a few seconds, as the agent
@@ -111,21 +119,27 @@ func hdcReplyFiles(text, cwd, home string) []string {
 		}
 	}
 	hdcCardsMu.Unlock()
-	if ok && (len(e.files) > 0 || time.Since(e.at) < 5*time.Second) {
+	if ok && (len(e.files) > 0 || fileLinkSince(e.at) < 5*time.Second) {
 		return e.files
 	}
+	gen := fileLinkProbeGen.Load()
 	var files []string
-	for _, abs := range outReplyLinks(text, cwd, home) {
+	for _, abs := range outReplyLinksCached(text, cwd, home) {
 		if hdcDeliverable(abs, cwd) {
 			files = append(files, abs)
 		}
 	}
-	hdcCardsMu.Lock()
-	if len(hdcCardsM) >= 512 {
-		hdcCardsPrev = hdcCardsM
-		hdcCardsM = make(map[hdcReplyFilesKey]hdcCardsE, 64)
+	if fn := hdcReplyFilesBeforeStore; fn != nil {
+		fn()
 	}
-	hdcCardsM[key] = hdcCardsE{files, time.Now()}
+	hdcCardsMu.Lock()
+	if fileLinkProbeGen.Load() == gen {
+		if len(hdcCardsM) >= 512 {
+			hdcCardsPrev = hdcCardsM
+			hdcCardsM = make(map[hdcReplyFilesKey]hdcCardsE, 64)
+		}
+		hdcCardsM[key] = hdcCardsE{files, fileLinkNowCall()}
+	}
 	hdcCardsMu.Unlock()
 	return files
 }

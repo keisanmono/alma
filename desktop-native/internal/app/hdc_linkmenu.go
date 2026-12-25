@@ -57,7 +57,7 @@ func (a *App) hdcFileLinkTarget(dest string, l ui.Element) {
 	if sel == nil || sel.Remote {
 		return
 	}
-	if abs, line, col, _ := hdcFileLinkPathIn(dest, a.hdcLinkDirs(sel), hdcHome()); abs != "" {
+	if abs, line, col, _ := hdcFileLinkPathInCached(dest, a.hdcLinkDirsCached(sel), hdcHome()); abs != "" {
 		l.LinkTarget(hdcMenuLink(abs, line, col))
 	}
 }
@@ -69,6 +69,9 @@ func (a *App) hdcFileLinkMenu(link string) ([]ui.LinkMenuItem, bool) {
 		if sel := a.hdcFileSelection(); sel != nil && !sel.Remote {
 			if d := hdcFolderLinkPath(link, hdcHome()); d != "" {
 				return mxDirLinkMenu(d), true
+			}
+			if abs, line, col, _ := hdcFileLinkPathIn(link, a.hdcLinkDirs(sel), hdcHome()); abs != "" {
+				return a.hdcFileMenuItems(abs, line, col), true
 			}
 		}
 		// Its file is gone since: its full path still copies, the one
@@ -83,6 +86,11 @@ func (a *App) hdcFileLinkMenu(link string) ([]ui.LinkMenuItem, bool) {
 	}
 	abs, line, col, ok := hdcParseMenuLink(link)
 	if !ok {
+		if sel := a.hdcFileSelection(); sel != nil && !sel.Remote && link != "" && !strings.HasPrefix(link, "#") && !brWebLink(link) {
+			if abs, line, col, _ := hdcFileLinkPathIn(link, a.hdcLinkDirs(sel), hdcHome()); abs != "" {
+				return a.hdcFileMenuItems(abs, line, col), true
+			}
+		}
 		return nil, false
 	}
 	return a.hdcFileMenuItems(abs, line, col), true
