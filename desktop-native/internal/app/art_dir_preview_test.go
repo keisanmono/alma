@@ -227,6 +227,11 @@ func TestDirAndAppBundleEntryPoints(t *testing.T) {
 	}
 
 	// 3. srcIsExternalLocalDir & srcOpenInSidebar.
+	// srcIsExternalLocalDir is non-blocking on cold paths; poll briefly for plainDir's background probe.
+	deadline := time.Now().Add(time.Second)
+	for !a.srcIsExternalLocalDir(plainDir) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
 	if !a.srcIsExternalLocalDir(appBundle) || !a.srcIsExternalLocalDir(plainDir) {
 		t.Fatalf("external dirs must report srcIsExternalLocalDir=true")
 	}

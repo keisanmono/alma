@@ -308,6 +308,9 @@ func New() *App {
 // Attach binds the window the app draws into.
 func (a *App) Attach(w *mygo.Window) {
 	a.win = w
+	if a.rc.parent == nil && !a.nwExtra() {
+		fileLinkSetRedraw(func() { a.updateMainOnly(func() {}) })
+	}
 	// Start the UI stall watchdog in all modes (including client-only, where
 	// fa6PowerStart never runs because there is no local backend).
 	uiStallWatchStart()

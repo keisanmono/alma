@@ -11,9 +11,9 @@ package app
 // absolute path is taken as written, wherever it is.
 
 import (
-	"os"
 	pathpkg "path"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -55,34 +55,82 @@ func fileLinkRooted(p string) bool {
 	return fileLinkHomeRel(p) || filepath.IsAbs(p) || strings.HasPrefix(p, "/") || fileLinkDrive(p)
 }
 
+const fileLinkDirsCap = 4096
+
 // fileLinkIsDir reports whether path is a folder here, asked as hdcIsFile
 // asks for a file (tests replace it).
-var fileLinkIsDir = func(path string) bool {
+var fileLinkIsDir = fileLinkIsDirSync
+
+func fileLinkIsDirSync(path string) bool {
 	fileLinkDirMu.Lock()
-	defer fileLinkDirMu.Unlock()
 	if fileLinkDirs[path] {
+		fileLinkDirMu.Unlock()
 		return true
 	}
 	if at, ok := fileLinkDirMissed[path]; ok && time.Since(at) < 5*time.Second {
+		fileLinkDirMu.Unlock()
 		return false
 	}
-	fi, err := os.Stat(path)
+	fileLinkDirMu.Unlock()
+
+	fi, err := fileLinkStatCall(path)
+
+	fileLinkDirMu.Lock()
 	if err == nil && fi.IsDir() {
+		if len(fileLinkDirs) >= fileLinkDirsCap {
+			fileLinkDirs = map[string]bool{}
+		}
 		fileLinkDirs[path] = true
 		delete(fileLinkDirMissed, path)
+		fileLinkDirMu.Unlock()
 		return true
 	}
 	if len(fileLinkDirMissed) > 1024 {
 		fileLinkDirMissed = map[string]time.Time{}
 	}
 	fileLinkDirMissed[path] = time.Now()
+	fileLinkDirMu.Unlock()
+	return false
+}
+
+// fileLinkIsDirCached reports whether path is known to be a folder without
+// blocking on disk I/O. On a cache miss or expired negative entry, it
+// enqueues a deduplicated background probe and returns false immediately.
+// Test overrides of fileLinkIsDir are preserved synchronously.
+func fileLinkIsDirCached(path string) bool {
+	if reflect.ValueOf(fileLinkIsDir).Pointer() != fileLinkIsDirDefaultPtr {
+		return fileLinkIsDir(path)
+	}
+	fileLinkDirMu.Lock()
+	if fileLinkDirs[path] {
+		fileLinkDirMu.Unlock()
+		return true
+	}
+	if at, ok := fileLinkDirMissed[path]; ok && time.Since(at) < 5*time.Second {
+		fileLinkDirMu.Unlock()
+		return false
+	}
+	if fileLinkDirPending[path] {
+		fileLinkDirMu.Unlock()
+		return false
+	}
+	fileLinkDirPending[path] = true
+	fileLinkDirMu.Unlock()
+
+	if !fileLinkProbeEnqueue(fileLinkProbeJob{kind: fileLinkProbeDir, path: path}) {
+		fileLinkDirMu.Lock()
+		delete(fileLinkDirPending, path)
+		fileLinkDirMu.Unlock()
+	}
 	return false
 }
 
 var (
-	fileLinkDirMu     sync.Mutex
-	fileLinkDirs      = map[string]bool{}
-	fileLinkDirMissed = map[string]time.Time{}
+	fileLinkDirMu           sync.Mutex
+	fileLinkDirs            = map[string]bool{}
+	fileLinkDirMissed       = map[string]time.Time{}
+	fileLinkDirPending      = map[string]bool{}
+	fileLinkIsDirDefaultPtr = reflect.ValueOf(fileLinkIsDirSync).Pointer()
 )
 
 // fileLinkFolder is the folder p, as a chat wrote it, is on this computer
@@ -90,6 +138,16 @@ var (
 // "" otherwise, and for a disk's root (`/` in a reply is a command or a
 // route far more often than the root folder).
 func fileLinkFolder(p, home string) string {
+	return fileLinkFolderWith(p, home, fileLinkIsDir)
+}
+
+// fileLinkFolderCached is the non-blocking render-time variant of
+// fileLinkFolder.
+func fileLinkFolderCached(p, home string) string {
+	return fileLinkFolderWith(p, home, fileLinkIsDirCached)
+}
+
+func fileLinkFolderWith(p, home string, isDir func(string) bool) string {
 	p = fileLinkClean(p)
 	if p == "" || len(p) > 1024 || strings.ContainsAny(p, "\n`") || !fileLinkRooted(p) {
 		return ""
@@ -98,7 +156,7 @@ func fileLinkFolder(p, home string) string {
 	if x == "" || filepath.Dir(x) == x || pathpkg.Dir(x) == x {
 		return ""
 	}
-	if !fileLinkIsDir(x) {
+	if !isDir(x) {
 		return ""
 	}
 	return x
@@ -114,6 +172,16 @@ func fileLinkDrive(p string) bool {
 // git checkouts they are in (an agent in packages/app may name a path
 // from the checkout's root); each once.
 func fileLinkPlaces(own string, more []string) []string {
+	return fileLinkPlacesWith(own, more, fileLinkGitRoot)
+}
+
+// fileLinkPlacesCached is the non-blocking render-time variant of
+// fileLinkPlaces.
+func fileLinkPlacesCached(own string, more []string) []string {
+	return fileLinkPlacesWith(own, more, fileLinkGitRootCached)
+}
+
+func fileLinkPlacesWith(own string, more []string, gitRoot func(string) string) []string {
 	var out []string
 	seen := map[string]bool{}
 	add := func(d string) {
@@ -133,34 +201,26 @@ func fileLinkPlaces(own string, more []string) []string {
 	}
 	n := len(out)
 	for i := 0; i < n; i++ {
-		add(fileLinkGitRoot(out[i]))
+		add(gitRoot(out[i]))
 	}
 	return out
 }
 
 var (
-	fileLinkGitMu    sync.Mutex
-	fileLinkGitRoots = map[string]string{}
+	fileLinkGitMu             sync.Mutex
+	fileLinkGitRoots          = map[string]string{}
+	fileLinkGitPending        = map[string]bool{}
+	fileLinkGitRootDefaultPtr = reflect.ValueOf(fileLinkGitRootSync).Pointer()
 )
 
-// fileLinkGitRoot is the root of the git checkout dir is inside, "" when
-// dir is that root or in none. Asked once per folder.
-var fileLinkGitRoot = func(dir string) string {
-	if dir == "" {
-		return ""
-	}
-	fileLinkGitMu.Lock()
-	defer fileLinkGitMu.Unlock()
-	if r, ok := fileLinkGitRoots[dir]; ok {
-		return r
-	}
-	root := ""
-	for d, i := filepath.Clean(dir), 0; i < 64; i++ {
-		if _, err := os.Stat(filepath.Join(d, ".git")); err == nil {
-			if d != filepath.Clean(dir) {
-				root = d
+func fileLinkFindGitRootUncached(dir string) string {
+	clean := filepath.Clean(dir)
+	for d, i := clean, 0; i < 64; i++ {
+		if _, err := fileLinkStatCall(filepath.Join(d, ".git")); err == nil {
+			if d != clean {
+				return d
 			}
-			break
+			return ""
 		}
 		up := filepath.Dir(d)
 		if up == d {
@@ -168,11 +228,63 @@ var fileLinkGitRoot = func(dir string) string {
 		}
 		d = up
 	}
+	return ""
+}
+
+// fileLinkGitRoot is the root of the git checkout dir is inside, "" when
+// dir is that root or in none. Asked once per folder.
+var fileLinkGitRoot = fileLinkGitRootSync
+
+func fileLinkGitRootSync(dir string) string {
+	if dir == "" {
+		return ""
+	}
+	fileLinkGitMu.Lock()
+	if r, ok := fileLinkGitRoots[dir]; ok {
+		fileLinkGitMu.Unlock()
+		return r
+	}
+	fileLinkGitMu.Unlock()
+
+	root := fileLinkFindGitRootUncached(dir)
+
+	fileLinkGitMu.Lock()
 	if len(fileLinkGitRoots) > 256 {
 		fileLinkGitRoots = map[string]string{}
 	}
 	fileLinkGitRoots[dir] = root
+	fileLinkGitMu.Unlock()
 	return root
+}
+
+// fileLinkGitRootCached returns the cached git root for dir without blocking
+// on disk I/O. On a cache miss, it enqueues a deduplicated background probe
+// and returns "" immediately. Test overrides of fileLinkGitRoot are preserved.
+func fileLinkGitRootCached(dir string) string {
+	if dir == "" {
+		return ""
+	}
+	if reflect.ValueOf(fileLinkGitRoot).Pointer() != fileLinkGitRootDefaultPtr {
+		return fileLinkGitRoot(dir)
+	}
+	fileLinkGitMu.Lock()
+	if r, ok := fileLinkGitRoots[dir]; ok {
+		fileLinkGitMu.Unlock()
+		return r
+	}
+	if fileLinkGitPending[dir] {
+		fileLinkGitMu.Unlock()
+		return ""
+	}
+	fileLinkGitPending[dir] = true
+	fileLinkGitMu.Unlock()
+
+	if !fileLinkProbeEnqueue(fileLinkProbeJob{kind: fileLinkProbeGitRoot, path: dir}) {
+		fileLinkGitMu.Lock()
+		delete(fileLinkGitPending, dir)
+		fileLinkGitMu.Unlock()
+	}
+	return ""
 }
 
 // fileLinkFind is the file p, as a chat wrote it, is on this computer:
@@ -181,6 +293,15 @@ var fileLinkGitRoot = func(dir string) string {
 // it. tried is every place looked at, the first of them the path as the
 // chat's own folder reads it.
 func fileLinkFind(p string, dirs []string, home string) (abs string, tried []string) {
+	return fileLinkFindWith(p, dirs, home, hdcIsFile)
+}
+
+// fileLinkFindCached is the non-blocking render-time variant of fileLinkFind.
+func fileLinkFindCached(p string, dirs []string, home string) (abs string, tried []string) {
+	return fileLinkFindWith(p, dirs, home, hdcIsFileCached)
+}
+
+func fileLinkFindWith(p string, dirs []string, home string, isFile func(string) bool) (abs string, tried []string) {
 	p = fileLinkClean(p)
 	if p == "" {
 		return "", nil
@@ -190,7 +311,7 @@ func fileLinkFind(p string, dirs []string, home string) (abs string, tried []str
 		if x == "" {
 			return "", nil
 		}
-		if hdcIsFile(x) {
+		if isFile(x) {
 			return x, []string{x}
 		}
 		return "", []string{x}
@@ -201,7 +322,7 @@ func fileLinkFind(p string, dirs []string, home string) (abs string, tried []str
 			continue
 		}
 		tried = append(tried, x)
-		if hdcIsFile(x) {
+		if isFile(x) {
 			return x, tried
 		}
 	}
@@ -220,7 +341,7 @@ func fileLinkFind(p string, dirs []string, home string) (abs string, tried []str
 			if x == "" {
 				continue
 			}
-			if hdcIsFile(x) {
+			if isFile(x) {
 				return x, append(tried, x)
 			}
 		}
@@ -311,6 +432,16 @@ func (a *App) hdcLinkDirs(sel *hdcSel) []string {
 	more := a.leadChildFolders(leadSelRef(sel))
 	more = append(more, a.hdsSwarmFolders(sel.HostID, sel.Pane.ID)...)
 	return fileLinkPlaces(sel.Pane.Cwd, more)
+}
+
+// hdcLinkDirsCached is the non-blocking render-time variant of hdcLinkDirs.
+func (a *App) hdcLinkDirsCached(sel *hdcSel) []string {
+	if sel == nil || sel.Remote {
+		return nil
+	}
+	more := a.leadChildFolders(leadSelRef(sel))
+	more = append(more, a.hdsSwarmFolders(sel.HostID, sel.Pane.ID)...)
+	return fileLinkPlacesCached(sel.Pane.Cwd, more)
 }
 
 // fileLinkNotFound is what a click on a path no folder has says: the

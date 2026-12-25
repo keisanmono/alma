@@ -91,6 +91,13 @@ var (
 	hdcCardsPrev = map[hdcReplyFilesKey]hdcCardsE{}
 )
 
+func hdcResetFileCardsCache() {
+	hdcCardsMu.Lock()
+	hdcCardsM = map[hdcReplyFilesKey]hdcCardsE{}
+	hdcCardsPrev = map[hdcReplyFilesKey]hdcCardsE{}
+	hdcCardsMu.Unlock()
+}
+
 // hdcReplyFiles is the files a reply in cwd hands over. Kept per reply; a
 // reply that names none is read again after a few seconds, as the agent
 // may be about to write the file.
@@ -115,7 +122,7 @@ func hdcReplyFiles(text, cwd, home string) []string {
 		return e.files
 	}
 	var files []string
-	for _, abs := range outReplyLinks(text, cwd, home) {
+	for _, abs := range outReplyLinksCached(text, cwd, home) {
 		if hdcDeliverable(abs, cwd) {
 			files = append(files, abs)
 		}

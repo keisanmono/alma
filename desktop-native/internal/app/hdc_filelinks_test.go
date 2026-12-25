@@ -1,8 +1,14 @@
 package app
 
 import (
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestHdcLinkFilePaths(t *testing.T) {
@@ -111,5 +117,184 @@ func TestHdcResolvePosixPathIsNotJoinedUnderCwd(t *testing.T) {
 	}
 	if got := hdcRelPath("/etc/hosts", cwd); got != "/etc/hosts" {
 		t.Errorf("outside: %q", got)
+	}
+}
+
+func fileLinkResetAllCaches() {
+	hdcFileMu.Lock()
+	hdcFileExist = map[string]bool{}
+	hdcFileMissed = map[string]time.Time{}
+	hdcFilePending = map[string]bool{}
+	hdcFileMu.Unlock()
+
+	fileLinkDirMu.Lock()
+	fileLinkDirs = map[string]bool{}
+	fileLinkDirMissed = map[string]time.Time{}
+	fileLinkDirPending = map[string]bool{}
+	fileLinkDirMu.Unlock()
+
+	fileLinkGitMu.Lock()
+	fileLinkGitRoots = map[string]string{}
+	fileLinkGitPending = map[string]bool{}
+	fileLinkGitMu.Unlock()
+
+	hdcResetLinkedCache()
+}
+
+func TestHdcLinkNonBlockingRenderProbeAndRedraw(t *testing.T) {
+	fileLinkResetAllCaches()
+	t.Cleanup(fileLinkResetAllCaches)
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "src", "app.ts")
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte("export {}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var statMu sync.Mutex
+	statCounts := map[string]int{}
+	const statDelay = 40 * time.Millisecond
+	restoreStat := fileLinkSetStat(func(p string) (os.FileInfo, error) {
+		statMu.Lock()
+		statCounts[p]++
+		statMu.Unlock()
+		time.Sleep(statDelay)
+		return os.Stat(p)
+	})
+	t.Cleanup(restoreStat)
+
+	restoreDelay := fileLinkSetRedrawDelay(5 * time.Millisecond)
+	t.Cleanup(restoreDelay)
+
+	redrawCh := make(chan struct{}, 8)
+	var redrawCount atomic.Int32
+	restoreRedraw := fileLinkSetRedraw(func() {
+		redrawCount.Add(1)
+		select {
+		case redrawCh <- struct{}{}:
+		default:
+		}
+	})
+	t.Cleanup(restoreRedraw)
+
+	text := "Check `src/app.ts:42` and `missing.ts`."
+	start := time.Now()
+	for i := range 5 {
+		got := hdcReplyLinkedIn(text+strings.Repeat(" ", i), []string{dir}, "")
+		if strings.Contains(got, "alma-file:") {
+			t.Fatalf("frame %d linked before background probe finished: %q", i, got)
+		}
+	}
+	if elapsed := time.Since(start); elapsed >= statDelay {
+		t.Fatalf("hdcReplyLinkedIn blocked UI thread for %v (statDelay=%v)", elapsed, statDelay)
+	}
+
+	select {
+	case <-redrawCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for redraw callback after background probe")
+	}
+
+	got := hdcReplyLinkedIn(text, []string{dir}, "")
+	want := "[`src/app.ts:42`](<alma-file:src%2Fapp.ts:42>)"
+	if !strings.Contains(got, want) {
+		t.Fatalf("after redraw, reply missing link %q:\n%s", want, got)
+	}
+	if strings.Contains(got, "missing.ts>") {
+		t.Fatalf("missing file was linked:\n%s", got)
+	}
+
+	statMu.Lock()
+	targetCalls := statCounts[target]
+	statMu.Unlock()
+	if targetCalls != 1 {
+		t.Fatalf("expected 1 deduplicated stat call for %q, got %d", target, targetCalls)
+	}
+	if n := redrawCount.Load(); n < 1 {
+		t.Fatalf("expected at least 1 redraw callback, got %d", n)
+	}
+}
+
+func TestHdcLinkSyncStatReleasesMutex(t *testing.T) {
+	fileLinkResetAllCaches()
+	t.Cleanup(fileLinkResetAllCaches)
+
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	restoreStat := fileLinkSetStat(func(p string) (os.FileInfo, error) {
+		entered <- struct{}{}
+		<-release
+		return nil, os.ErrNotExist
+	})
+	t.Cleanup(restoreStat)
+
+	done := make(chan struct{}, 2)
+	go func() {
+		hdcIsFile("/concurrent/a.go")
+		done <- struct{}{}
+	}()
+	go func() {
+		hdcIsFile("/concurrent/b.go")
+		done <- struct{}{}
+	}()
+
+	for range 2 {
+		select {
+		case <-entered:
+		case <-time.After(time.Second):
+			close(release)
+			t.Fatal("hdcIsFile held hdcFileMu across os.Stat (concurrent calls serialized)")
+		}
+	}
+	close(release)
+	for range 2 {
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for concurrent hdcIsFile calls")
+		}
+	}
+}
+
+func TestHdcLinkFileCacheSizeCap(t *testing.T) {
+	fileLinkResetAllCaches()
+	t.Cleanup(fileLinkResetAllCaches)
+
+	tmpFile := filepath.Join(t.TempDir(), "real.txt")
+	if err := os.WriteFile(tmpFile, []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	realInfo, err := os.Stat(tmpFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	restoreStat := fileLinkSetStat(func(p string) (os.FileInfo, error) {
+		if strings.HasPrefix(p, "/cap-exist/") {
+			return realInfo, nil
+		}
+		return nil, os.ErrNotExist
+	})
+	t.Cleanup(restoreStat)
+
+	for i := range hdcFileExistCap + 25 {
+		hdcIsFile(fmt.Sprintf("/cap-exist/%d.go", i))
+	}
+	for i := range hdcFileMissedCap + 25 {
+		hdcIsFile(fmt.Sprintf("/cap-miss/%d.go", i))
+	}
+
+	hdcFileMu.Lock()
+	existLen := len(hdcFileExist)
+	missedLen := len(hdcFileMissed)
+	hdcFileMu.Unlock()
+	if existLen > hdcFileExistCap {
+		t.Fatalf("hdcFileExist grew past cap: %d > %d", existLen, hdcFileExistCap)
+	}
+	if missedLen > hdcFileMissedCap {
+		t.Fatalf("hdcFileMissed grew past cap: %d > %d", missedLen, hdcFileMissedCap)
 	}
 }

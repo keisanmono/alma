@@ -3,11 +3,14 @@ package app
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
+	"os"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 
@@ -189,6 +192,29 @@ func BenchmarkHdcReplyLinkedIn_CacheHit(b *testing.B) {
 	b.ResetTimer()
 	for b.Loop() {
 		if got := hdcReplyLinkedIn(benchHdcReplyMsg, dirs, "/tmp"); len(got) == 0 {
+			b.Fatal("empty")
+		}
+	}
+}
+
+func BenchmarkHdcReplyLinkedIn_StreamingCacheMiss(b *testing.B) {
+	fileLinkResetAllCaches()
+	b.Cleanup(fileLinkResetAllCaches)
+	restoreStat := fileLinkSetStat(func(p string) (os.FileInfo, error) {
+		time.Sleep(5 * time.Millisecond)
+		return nil, os.ErrNotExist
+	})
+	b.Cleanup(restoreStat)
+
+	dirs := []string{"/tmp/nonexistent-streaming-bench-dir"}
+	b.ReportAllocs()
+	b.ResetTimer()
+	i := 0
+	for b.Loop() {
+		// Streaming deltas change the reply text on every frame, missing hdcLinked.
+		msg := fmt.Sprintf("%s delta-%d", benchHdcReplyMsg, i)
+		i++
+		if got := hdcReplyLinkedIn(msg, dirs, "/tmp"); len(got) == 0 {
 			b.Fatal("empty")
 		}
 	}

@@ -248,7 +248,7 @@ func (a *App) w5FileActsOf(c *ui.Context, path, ws string) w5FileActs {
 			}
 		}
 	}
-	localDir := !inTreeDir && !inTreeFile && !a.artWorkspaceIsRemote(s) && fileLinkIsDir(path)
+	localDir := !inTreeDir && !inTreeFile && !a.artWorkspaceIsRemote(s) && fileLinkIsDirCached(path)
 	isDir := inTreeDir || localDir
 	openExternally := func() {
 		if mygo.App.IsReady() {

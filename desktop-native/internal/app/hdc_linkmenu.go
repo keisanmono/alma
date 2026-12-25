@@ -57,7 +57,7 @@ func (a *App) hdcFileLinkTarget(dest string, l ui.Element) {
 	if sel == nil || sel.Remote {
 		return
 	}
-	if abs, line, col, _ := hdcFileLinkPathIn(dest, a.hdcLinkDirs(sel), hdcHome()); abs != "" {
+	if abs, line, col, _ := hdcFileLinkPathInCached(dest, a.hdcLinkDirsCached(sel), hdcHome()); abs != "" {
 		l.LinkTarget(hdcMenuLink(abs, line, col))
 	}
 }

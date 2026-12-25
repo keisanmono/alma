@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -244,5 +245,197 @@ func TestLeadLinksFindFromParentName(t *testing.T) {
 	}
 	if abs, _ := fileLinkFind("别的/第六部分草稿.md", dirs, ""); abs != "" {
 		t.Errorf("a folder name no dir has found %q", abs)
+	}
+}
+
+func TestLeadLinksNonBlockingDirAndGitRootProbes(t *testing.T) {
+	fileLinkResetAllCaches()
+	t.Cleanup(fileLinkResetAllCaches)
+
+	repo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sub := filepath.Join(repo, "packages", "app")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	exports := filepath.Join(t.TempDir(), "exports")
+	if err := os.MkdirAll(exports, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var statMu sync.Mutex
+	statCounts := map[string]int{}
+	const statDelay = 30 * time.Millisecond
+	restoreStat := fileLinkSetStat(func(p string) (os.FileInfo, error) {
+		statMu.Lock()
+		statCounts[p]++
+		statMu.Unlock()
+		time.Sleep(statDelay)
+		return os.Stat(p)
+	})
+	t.Cleanup(restoreStat)
+
+	restoreDelay := fileLinkSetRedrawDelay(5 * time.Millisecond)
+	t.Cleanup(restoreDelay)
+
+	redrawCh := make(chan struct{}, 8)
+	restoreRedraw := fileLinkSetRedraw(func() {
+		select {
+		case redrawCh <- struct{}{}:
+		default:
+		}
+	})
+	t.Cleanup(restoreRedraw)
+
+	start := time.Now()
+	for range 5 {
+		if dirs := fileLinkPlacesCached(sub, nil); len(dirs) != 1 || dirs[0] != sub {
+			t.Fatalf("cold fileLinkPlacesCached = %q, want [%s]", dirs, sub)
+		}
+		if got := fileLinkFolderCached(exports, ""); got != "" {
+			t.Fatalf("cold fileLinkFolderCached = %q, want empty", got)
+		}
+	}
+	if elapsed := time.Since(start); elapsed >= statDelay {
+		t.Fatalf("cached dir/git-root lookups blocked for %v (statDelay=%v)", elapsed, statDelay)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	gotRedraw := false
+	for time.Now().Before(deadline) {
+		select {
+		case <-redrawCh:
+			gotRedraw = true
+		default:
+		}
+		dirs := fileLinkPlacesCached(sub, nil)
+		folder := fileLinkFolderCached(exports, "")
+		if len(dirs) == 2 && dirs[1] == repo && folder == exports && gotRedraw {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if dirs := fileLinkPlacesCached(sub, nil); len(dirs) != 2 || dirs[1] != repo {
+		t.Fatalf("after probe, fileLinkPlacesCached = %q, want [%s %s]", dirs, sub, repo)
+	}
+	if folder := fileLinkFolderCached(exports, ""); folder != exports {
+		t.Fatalf("after probe, fileLinkFolderCached = %q, want %q", folder, exports)
+	}
+	if !gotRedraw {
+		t.Fatal("expected redraw notification after discovering dir/git root")
+	}
+
+	statMu.Lock()
+	dirCalls := statCounts[exports]
+	gitCalls := statCounts[filepath.Join(sub, ".git")]
+	statMu.Unlock()
+	if dirCalls != 1 {
+		t.Fatalf("expected 1 deduplicated dir probe for %q, got %d", exports, dirCalls)
+	}
+	if gitCalls != 1 {
+		t.Fatalf("expected 1 deduplicated git-root probe for %q, got %d", sub, gitCalls)
+	}
+}
+
+// Regression test: render-time hdcReplyLinkedIn and fileLinkPlacesCached must
+// never block even when os.Stat is stalled on slow disk/network mounts.
+func TestLeadLinksRenderDoesNotBlockOnSlowStat(t *testing.T) {
+	fileLinkResetAllCaches()
+	t.Cleanup(fileLinkResetAllCaches)
+
+	gate := make(chan struct{})
+	restoreStat := fileLinkSetStat(func(p string) (os.FileInfo, error) {
+		<-gate
+		return nil, os.ErrNotExist
+	})
+	t.Cleanup(func() {
+		select {
+		case <-gate:
+		default:
+			close(gate)
+		}
+		restoreStat()
+	})
+
+	start := time.Now()
+	_ = fileLinkPlacesCached("/slow-mount/repo/packages/app", nil)
+	_ = hdcReplyLinkedIn("Inspect `src/main.go:10` and `/slow-mount/out`", []string{"/slow-mount/repo/packages/app"}, "/slow-mount/home")
+	if elapsed := time.Since(start); elapsed > 20*time.Millisecond {
+		t.Fatalf("render path blocked on stalled os.Stat: %v", elapsed)
+	}
+	close(gate)
+}
+
+func TestLeadLinksSyncStatReleasesMutexes(t *testing.T) {
+	fileLinkResetAllCaches()
+	t.Cleanup(fileLinkResetAllCaches)
+
+	// Verify fileLinkIsDir releases fileLinkDirMu during os.Stat.
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	restoreStat := fileLinkSetStat(func(p string) (os.FileInfo, error) {
+		entered <- struct{}{}
+		<-release
+		return nil, os.ErrNotExist
+	})
+	t.Cleanup(restoreStat)
+
+	done := make(chan struct{}, 2)
+	go func() {
+		fileLinkIsDir("/concurrent-dir/a")
+		done <- struct{}{}
+	}()
+	go func() {
+		fileLinkIsDir("/concurrent-dir/b")
+		done <- struct{}{}
+	}()
+	for range 2 {
+		select {
+		case <-entered:
+		case <-time.After(time.Second):
+			close(release)
+			t.Fatal("fileLinkIsDir held fileLinkDirMu across os.Stat")
+		}
+	}
+	close(release)
+	for range 2 {
+		<-done
+	}
+
+	// Verify fileLinkGitRoot releases fileLinkGitMu during os.Stat.
+	entered2 := make(chan struct{}, 2)
+	release2 := make(chan struct{})
+	restoreStat2 := fileLinkSetStat(func(p string) (os.FileInfo, error) {
+		select {
+		case entered2 <- struct{}{}:
+		default:
+		}
+		<-release2
+		return nil, os.ErrNotExist
+	})
+	defer restoreStat2()
+
+	done2 := make(chan struct{}, 2)
+	go func() {
+		fileLinkGitRoot("/concurrent-git/a")
+		done2 <- struct{}{}
+	}()
+	go func() {
+		fileLinkGitRoot("/concurrent-git/b")
+		done2 <- struct{}{}
+	}()
+	for range 2 {
+		select {
+		case <-entered2:
+		case <-time.After(time.Second):
+			close(release2)
+			t.Fatal("fileLinkGitRoot held fileLinkGitMu across os.Stat")
+		}
+	}
+	close(release2)
+	for range 2 {
+		<-done2
 	}
 }

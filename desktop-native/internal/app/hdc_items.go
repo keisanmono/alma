@@ -681,7 +681,7 @@ func (a *App) hdcAssistant(c *ui.Context, p *theme.Palette, ps *hdcPaneSt, id, t
 	col.Children(func() {
 		shown := text
 		if ps.sel != nil && !ps.sel.Remote {
-			shown = hdcReplyLinkedIn(text, a.hdcLinkDirs(ps.sel), hdcHome()) // hdc_filelinks.go; a lead's threads' folders too (lead_filelinks.go)
+			shown = hdcReplyLinkedIn(text, a.hdcLinkDirsCached(ps.sel), hdcHome()) // hdc_filelinks.go; a lead's threads' folders too (lead_filelinks.go)
 		}
 		if id != "" {
 			end := a.findMD(&md.reply, id, "a") // hdc_find.go

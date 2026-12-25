@@ -78,6 +78,9 @@ type outSubMemo struct {
 // get is the files of key's transcript at sig, built by fill when either
 // changed.
 func (m *outSubMemo) get(key string, sig uint64, cwd string, local bool, fill func(col *outCollector, memo *outMemo, links *outLinkMemo)) []outFile {
+	if local {
+		sig = outSig(sig, "probe", int(fileLinkProbeGen.Load()))
+	}
 	if m.built && m.key == key && m.sig == sig {
 		return m.files
 	}
@@ -216,7 +219,7 @@ func (o *outCollector) list(cwd string, local bool) []outFile {
 		}
 		f.rel = hdcRelPath(f.path, cwd)
 		if local {
-			if x := hdcResolvePath(f.path, cwd, home); x != "" && hdcIsFile(x) {
+			if x := hdcResolvePath(f.path, cwd, home); x != "" && hdcIsFileCached(x) {
 				f.abs = x
 			}
 		}
@@ -810,6 +813,9 @@ func outSig(h uint64, s string, n int) uint64 {
 // text or a tool call does.
 func hdcOutSig(cwd string, local bool, items []herdr.ChatItem) uint64 {
 	sig := outSig(0, cwd, len(items))
+	if local {
+		sig = outSig(sig, "probe", int(fileLinkProbeGen.Load()))
+	}
 	for i := range items {
 		if it := &items[i]; it.Kind == herdr.KindAssistant && local {
 			sig = outSig(sig, it.ID, len(it.Text))
@@ -1168,6 +1174,7 @@ func (a *App) artOutputs(s *artState, threadID string, msgs []api.Message) ([]ou
 	wsPath := a.artThreadWsPath(s, threadID)
 	st := s.outputs.threadCache(threadID)
 	sig := outSig(0, threadID+"\x00"+wsPath, len(msgs))
+	sig = outSig(sig, "probe", int(fileLinkProbeGen.Load()))
 	type taskStatus struct{ running, failed bool }
 	var statuses map[string]taskStatus
 	for i := range msgs {

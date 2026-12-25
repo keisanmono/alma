@@ -23,13 +23,26 @@ var outMdLinkRe = regexp.MustCompile(`\]\(\s*(?:<([^<>\n]+)>|([^()<>\s]+))(?:\s+
 // they come; code blocks are left out, as in the reply's own file links
 // (hdcLinkFilePaths).
 func outReplyLinks(text, cwd, home string) []string {
+	return outReplyLinksWith(text, cwd, home, hdcIsFile, hdcFileLinkPathIn)
+}
+
+// outReplyLinksCached is the non-blocking render-time variant of outReplyLinks.
+func outReplyLinksCached(text, cwd, home string) []string {
+	return outReplyLinksWith(text, cwd, home, hdcIsFileCached, hdcFileLinkPathInCached)
+}
+
+func outReplyLinksWith(
+	text, cwd, home string,
+	isFile func(string) bool,
+	linkPath func(string, []string, string) (string, int, int, []string),
+) []string {
 	if !strings.Contains(text, "`") && !strings.Contains(text, "](") && !strings.Contains(text, "/") {
 		return nil
 	}
 	var out []string
 	seen := map[string]bool{}
 	take := func(abs string) {
-		if abs != "" && !seen[abs] && hdcIsFile(abs) {
+		if abs != "" && !seen[abs] && isFile(abs) {
 			seen[abs] = true
 			out = append(out, abs)
 		}
@@ -82,7 +95,7 @@ func outReplyLinks(text, cwd, home string) []string {
 				} else {
 					target = line[m[4]:m[5]]
 				}
-				if abs, _, _ := hdcFileLinkPath(target, cwd, home); abs != "" {
+				if abs, _, _, _ := linkPath(target, []string{cwd}, home); abs != "" {
 					hits = append(hits, hit{m[0], abs})
 				}
 			}
@@ -110,6 +123,7 @@ type outLinkMemo struct {
 
 type outLinkE struct {
 	n     int
+	gen   uint64
 	links []string
 }
 
@@ -118,11 +132,12 @@ func (o *outLinkMemo) links(key, text, cwd, home string) []string {
 		o.m, o.seen = map[string]outLinkE{}, map[string]bool{}
 	}
 	o.seen[key] = true
-	if e, ok := o.m[key]; ok && e.n == len(text) {
+	gen := fileLinkProbeGen.Load()
+	if e, ok := o.m[key]; ok && e.n == len(text) && e.gen == gen {
 		return e.links
 	}
-	l := outReplyLinks(text, cwd, home)
-	o.m[key] = outLinkE{len(text), l}
+	l := outReplyLinksCached(text, cwd, home)
+	o.m[key] = outLinkE{len(text), gen, l}
 	return l
 }
 

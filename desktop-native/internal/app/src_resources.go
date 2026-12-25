@@ -901,7 +901,7 @@ func srcMenuAction(c *ui.Context, p *theme.Palette, key string, icon *ui.SVG, la
 // or an external/ignored folder), so the sidebar cannot preview or reveal it.
 func (a *App) srcIsExternalLocalDir(path string) bool {
 	s := a.artS()
-	if a.artWorkspaceIsRemote(s) || !fileLinkIsDir(path) {
+	if a.artWorkspaceIsRemote(s) || !fileLinkIsDirCached(path) {
 		return false
 	}
 	if rel, inWs := x1WorkspaceRel(path, s.wsPath); inWs {

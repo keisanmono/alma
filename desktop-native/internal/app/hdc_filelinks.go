@@ -5,11 +5,13 @@ import (
 	"os"
 	pathpkg "path"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -103,41 +105,299 @@ type hdcReplyLinkKey struct {
 	text string
 }
 
-var (
-	hdcFileMu     sync.Mutex
-	hdcFileExist  = map[string]bool{}
-	hdcFileMissed = map[string]time.Time{}
-	hdcLinkedMu   sync.Mutex
-	hdcLinked     = map[hdcReplyLinkKey]hdcLinkedText{}
-	hdcLinkedPrev = map[hdcReplyLinkKey]hdcLinkedText{}
+const (
+	hdcFileExistCap      = 4096
+	hdcFileMissedCap     = 1024
+	fileLinkProbeCap     = 256
+	fileLinkProbeWorkers = 2
 )
+
+type fileLinkProbeKind uint8
+
+const (
+	fileLinkProbeFile fileLinkProbeKind = iota
+	fileLinkProbeDir
+	fileLinkProbeGitRoot
+)
+
+type fileLinkProbeJob struct {
+	kind fileLinkProbeKind
+	path string
+}
+
+var (
+	hdcFileMu      sync.Mutex
+	hdcFileExist   = map[string]bool{}
+	hdcFileMissed  = map[string]time.Time{}
+	hdcFilePending = map[string]bool{}
+	hdcLinkedMu    sync.Mutex
+	hdcLinked      = map[hdcReplyLinkKey]hdcLinkedText{}
+	hdcLinkedPrev  = map[hdcReplyLinkKey]hdcLinkedText{}
+
+	fileLinkStatMu sync.RWMutex
+	fileLinkStat   = os.Stat
+
+	fileLinkProbeOnce sync.Once
+	fileLinkProbeCh   chan fileLinkProbeJob
+	fileLinkProbeGen  atomic.Uint64
+
+	fileLinkRedrawMu    sync.Mutex
+	fileLinkRedrawFn    func()
+	fileLinkRedrawTimer *time.Timer
+	fileLinkRedrawDelay = 16 * time.Millisecond
+
+	hdcIsFileDefaultPtr = reflect.ValueOf(hdcIsFileSync).Pointer()
+)
+
+func fileLinkStatCall(path string) (os.FileInfo, error) {
+	fileLinkStatMu.RLock()
+	fn := fileLinkStat
+	fileLinkStatMu.RUnlock()
+	return fn(path)
+}
+
+// fileLinkSetStat replaces the stat function used by file-link probes (for
+// tests and benchmarks) and returns a restore function.
+func fileLinkSetStat(fn func(string) (os.FileInfo, error)) func() {
+	fileLinkStatMu.Lock()
+	old := fileLinkStat
+	if fn != nil {
+		fileLinkStat = fn
+	} else {
+		fileLinkStat = os.Stat
+	}
+	fileLinkStatMu.Unlock()
+	return func() {
+		fileLinkStatMu.Lock()
+		fileLinkStat = old
+		fileLinkStatMu.Unlock()
+	}
+}
+
+// fileLinkSetRedraw registers the UI redraw callback invoked (coalesced) when
+// background file/dir/git-root probes discover a new entry.
+func fileLinkSetRedraw(fn func()) func() {
+	fileLinkRedrawMu.Lock()
+	old := fileLinkRedrawFn
+	fileLinkRedrawFn = fn
+	fileLinkRedrawMu.Unlock()
+	return func() {
+		fileLinkRedrawMu.Lock()
+		fileLinkRedrawFn = old
+		if fileLinkRedrawTimer != nil {
+			fileLinkRedrawTimer.Stop()
+			fileLinkRedrawTimer = nil
+		}
+		fileLinkRedrawMu.Unlock()
+	}
+}
+
+func fileLinkSetRedrawDelay(d time.Duration) func() {
+	fileLinkRedrawMu.Lock()
+	old := fileLinkRedrawDelay
+	fileLinkRedrawDelay = d
+	fileLinkRedrawMu.Unlock()
+	return func() {
+		fileLinkRedrawMu.Lock()
+		fileLinkRedrawDelay = old
+		fileLinkRedrawMu.Unlock()
+	}
+}
+
+func fileLinkNotifyDiscovered() {
+	fileLinkProbeGen.Add(1)
+	hdcResetLinkedCache()
+	fileLinkRedrawMu.Lock()
+	fn := fileLinkRedrawFn
+	delay := fileLinkRedrawDelay
+	if fn == nil {
+		fileLinkRedrawMu.Unlock()
+		return
+	}
+	if delay <= 0 {
+		fileLinkRedrawMu.Unlock()
+		fn()
+		return
+	}
+	if fileLinkRedrawTimer == nil {
+		fileLinkRedrawTimer = time.AfterFunc(delay, func() {
+			fileLinkRedrawMu.Lock()
+			fileLinkRedrawTimer = nil
+			cb := fileLinkRedrawFn
+			fileLinkRedrawMu.Unlock()
+			if cb != nil {
+				cb()
+			}
+		})
+	}
+	fileLinkRedrawMu.Unlock()
+}
+
+func fileLinkProbeStart() {
+	fileLinkProbeOnce.Do(func() {
+		fileLinkProbeCh = make(chan fileLinkProbeJob, fileLinkProbeCap)
+		for range fileLinkProbeWorkers {
+			go fileLinkProbeWorker(fileLinkProbeCh)
+		}
+	})
+}
+
+func fileLinkProbeEnqueue(job fileLinkProbeJob) bool {
+	fileLinkProbeStart()
+	select {
+	case fileLinkProbeCh <- job:
+		return true
+	default:
+		return false
+	}
+}
+
+func fileLinkProbeWorker(ch <-chan fileLinkProbeJob) {
+	for job := range ch {
+		switch job.kind {
+		case fileLinkProbeFile:
+			fi, err := fileLinkStatCall(job.path)
+			discovered := false
+			hdcFileMu.Lock()
+			delete(hdcFilePending, job.path)
+			if err == nil && !fi.IsDir() {
+				if !hdcFileExist[job.path] {
+					discovered = true
+				}
+				if len(hdcFileExist) >= hdcFileExistCap {
+					hdcFileExist = map[string]bool{}
+				}
+				hdcFileExist[job.path] = true
+				delete(hdcFileMissed, job.path)
+			} else {
+				if len(hdcFileMissed) >= hdcFileMissedCap {
+					hdcFileMissed = map[string]time.Time{}
+				}
+				hdcFileMissed[job.path] = time.Now()
+			}
+			hdcFileMu.Unlock()
+			if discovered {
+				fileLinkNotifyDiscovered()
+			}
+		case fileLinkProbeDir:
+			fi, err := fileLinkStatCall(job.path)
+			discovered := false
+			fileLinkDirMu.Lock()
+			delete(fileLinkDirPending, job.path)
+			if err == nil && fi.IsDir() {
+				if !fileLinkDirs[job.path] {
+					discovered = true
+				}
+				if len(fileLinkDirs) >= fileLinkDirsCap {
+					fileLinkDirs = map[string]bool{}
+				}
+				fileLinkDirs[job.path] = true
+				delete(fileLinkDirMissed, job.path)
+			} else {
+				if len(fileLinkDirMissed) > 1024 {
+					fileLinkDirMissed = map[string]time.Time{}
+				}
+				fileLinkDirMissed[job.path] = time.Now()
+			}
+			fileLinkDirMu.Unlock()
+			if discovered {
+				fileLinkNotifyDiscovered()
+			}
+		case fileLinkProbeGitRoot:
+			root := fileLinkFindGitRootUncached(job.path)
+			discovered := false
+			fileLinkGitMu.Lock()
+			delete(fileLinkGitPending, job.path)
+			prev, had := fileLinkGitRoots[job.path]
+			if root != "" && (!had || prev != root) {
+				discovered = true
+			}
+			if len(fileLinkGitRoots) > 256 {
+				fileLinkGitRoots = map[string]string{}
+			}
+			fileLinkGitRoots[job.path] = root
+			fileLinkGitMu.Unlock()
+			if discovered {
+				fileLinkNotifyDiscovered()
+			}
+		}
+	}
+}
 
 func hdcResetLinkedCache() {
 	hdcLinkedMu.Lock()
 	hdcLinked = map[hdcReplyLinkKey]hdcLinkedText{}
 	hdcLinkedPrev = map[hdcReplyLinkKey]hdcLinkedText{}
 	hdcLinkedMu.Unlock()
+	hdcResetFileCardsCache()
 }
 
 // hdcIsFile reports whether path is a file here. A file found stays found;
 // one missing is asked again after a few seconds, as the agent may be
 // about to write it.
-var hdcIsFile = func(path string) bool {
+var hdcIsFile = hdcIsFileSync
+
+func hdcIsFileSync(path string) bool {
 	hdcFileMu.Lock()
-	defer hdcFileMu.Unlock()
 	if hdcFileExist[path] {
+		hdcFileMu.Unlock()
 		return true
 	}
 	if at, ok := hdcFileMissed[path]; ok && time.Since(at) < 5*time.Second {
+		hdcFileMu.Unlock()
 		return false
 	}
-	fi, err := os.Stat(path)
+	hdcFileMu.Unlock()
+
+	fi, err := fileLinkStatCall(path)
+
+	hdcFileMu.Lock()
 	if err == nil && !fi.IsDir() {
+		if len(hdcFileExist) >= hdcFileExistCap {
+			hdcFileExist = map[string]bool{}
+		}
 		hdcFileExist[path] = true
 		delete(hdcFileMissed, path)
+		hdcFileMu.Unlock()
 		return true
 	}
+	if len(hdcFileMissed) >= hdcFileMissedCap {
+		hdcFileMissed = map[string]time.Time{}
+	}
 	hdcFileMissed[path] = time.Now()
+	hdcFileMu.Unlock()
+	return false
+}
+
+// hdcIsFileCached reports whether path is known to be a file without blocking
+// the caller on disk I/O. On a cache miss or expired negative entry, it
+// enqueues a deduplicated background probe and returns false immediately.
+// Test overrides of hdcIsFile are preserved synchronously.
+func hdcIsFileCached(path string) bool {
+	if reflect.ValueOf(hdcIsFile).Pointer() != hdcIsFileDefaultPtr {
+		return hdcIsFile(path)
+	}
+	hdcFileMu.Lock()
+	if hdcFileExist[path] {
+		hdcFileMu.Unlock()
+		return true
+	}
+	if at, ok := hdcFileMissed[path]; ok && time.Since(at) < 5*time.Second {
+		hdcFileMu.Unlock()
+		return false
+	}
+	if hdcFilePending[path] {
+		hdcFileMu.Unlock()
+		return false
+	}
+	hdcFilePending[path] = true
+	hdcFileMu.Unlock()
+
+	if !fileLinkProbeEnqueue(fileLinkProbeJob{kind: fileLinkProbeFile, path: path}) {
+		hdcFileMu.Lock()
+		delete(hdcFilePending, path)
+		hdcFileMu.Unlock()
+	}
 	return false
 }
 
@@ -184,7 +444,7 @@ func hdcReplyLinkedIn(text string, dirs []string, home string) string {
 	if ok && (!e.missed || time.Since(e.at) < 5*time.Second) {
 		return e.out
 	}
-	out, missed := hdcLinkFilePathsIn(text, dirs, home)
+	out, missed := hdcLinkFilePathsInCached(text, dirs, home)
 	hdcLinkedMu.Lock()
 	if len(hdcLinked) >= 512 {
 		hdcLinkedPrev = hdcLinked
@@ -222,6 +482,23 @@ func hdcNonEmpty(dirs []string) []string {
 // hdcLinkFilePathsIn is hdcLinkFilePaths with a path looked for in each
 // of dirs in turn (fileLinkFind); an absolute one is taken as written.
 func hdcLinkFilePathsIn(text string, dirs []string, home string) (out string, missed bool) {
+	return hdcLinkFilePathsInWith(text, dirs, home, fileLinkFind, fileLinkFolder)
+}
+
+// hdcLinkFilePathsInCached is the non-blocking render-time variant of
+// hdcLinkFilePathsIn. Uncached paths enqueue background probes and stay
+// plain inline code until the probe finishes and triggers a redraw.
+func hdcLinkFilePathsInCached(text string, dirs []string, home string) (out string, missed bool) {
+	return hdcLinkFilePathsInWith(text, dirs, home, fileLinkFindCached, fileLinkFolderCached)
+}
+
+func hdcLinkFilePathsInWith(
+	text string,
+	dirs []string,
+	home string,
+	find func(string, []string, string) (string, []string),
+	folder func(string, string) string,
+) (out string, missed bool) {
 	dirs = hdcNonEmpty(dirs)
 	if len(dirs) == 0 || !strings.ContainsAny(text, "`/\\") {
 		return text, false
@@ -242,14 +519,16 @@ func hdcLinkFilePathsIn(text string, dirs []string, home string) (out string, mi
 		if !strings.ContainsAny(line, "`/\\") {
 			continue
 		}
-		lines[i] = hdcLinkBarePathsIn(line, dirs, home)
+		var bareMissed bool
+		lines[i], bareMissed = hdcLinkBarePathsInWith(line, dirs, home, find, folder)
+		missed = missed || bareMissed
 		lines[i] = hdcInlineCodeRe.ReplaceAllStringFunc(lines[i], func(span string) string {
 			code := span[1 : len(span)-1]
 			if !hdcCodePathRe.MatchString(code) && !hdcLoosePath(code) && !hdcRootedCode(code) {
 				return span
 			}
 			p, _, _ := hdcSplitLoc(code)
-			if abs, tried := fileLinkFind(p, dirs, home); abs == "" && fileLinkFolder(p, home) == "" {
+			if abs, tried := find(p, dirs, home); abs == "" && folder(p, home) == "" {
 				missed = missed || len(tried) > 0
 				return span
 			}
@@ -284,10 +563,22 @@ func hdcLinkBarePaths(line, cwd, home string) string {
 }
 
 func hdcLinkBarePathsIn(line string, dirs []string, home string) string {
+	out, _ := hdcLinkBarePathsInWith(line, dirs, home, fileLinkFind, fileLinkFolder)
+	return out
+}
+
+func hdcLinkBarePathsInWith(
+	line string,
+	dirs []string,
+	home string,
+	find func(string, []string, string) (string, []string),
+	folder func(string, string) string,
+) (string, bool) {
 	if !strings.ContainsAny(line, "/\\") {
-		return line
+		return line, false
 	}
 	var b strings.Builder
+	missed := false
 	last := 0
 	plain := func(seg string) {
 		locs := hdcBarePathRe.FindAllStringSubmatchIndex(seg, -1)
@@ -297,7 +588,8 @@ func hdcLinkBarePathsIn(line string, dirs []string, home string) string {
 			if strings.HasPrefix(strings.TrimPrefix(p, "~"), "//") {
 				continue
 			}
-			if abs, _ := fileLinkFind(p, dirs, home); abs == "" && fileLinkFolder(p, home) == "" {
+			if abs, tried := find(p, dirs, home); abs == "" && folder(p, home) == "" {
+				missed = missed || len(tried) > 0
 				continue
 			}
 			b.WriteString(seg[at:l[2]])
@@ -312,7 +604,7 @@ func hdcLinkBarePathsIn(line string, dirs []string, home string) string {
 		last = k[1]
 	}
 	plain(line[last:])
-	return b.String()
+	return b.String(), missed
 }
 
 // hdcMDEscape escapes what Markdown would read in a path.
@@ -338,11 +630,26 @@ func hdcFileLinkPath(link, cwd, home string) (abs string, line, col int) {
 // of dirs in turn; tried is where it was looked for, also when it was
 // found nowhere (a link to elsewhere has none).
 func hdcFileLinkPathIn(link string, dirs []string, home string) (abs string, line, col int, tried []string) {
+	return hdcFileLinkPathInWith(link, dirs, home, fileLinkFind)
+}
+
+// hdcFileLinkPathInCached is the non-blocking render-time variant of
+// hdcFileLinkPathIn.
+func hdcFileLinkPathInCached(link string, dirs []string, home string) (abs string, line, col int, tried []string) {
+	return hdcFileLinkPathInWith(link, dirs, home, fileLinkFindCached)
+}
+
+func hdcFileLinkPathInWith(
+	link string,
+	dirs []string,
+	home string,
+	find func(string, []string, string) (string, []string),
+) (abs string, line, col int, tried []string) {
 	p, line, col, ok := hdcLinkLoc(link)
 	if !ok {
 		return "", 0, 0, nil
 	}
-	abs, tried = fileLinkFind(p, hdcNonEmpty(dirs), home)
+	abs, tried = find(p, hdcNonEmpty(dirs), home)
 	if abs == "" {
 		return "", 0, 0, tried
 	}
