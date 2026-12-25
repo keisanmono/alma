@@ -222,23 +222,33 @@ type fileLinkAppRedraw struct {
 }
 
 var (
-	hdcFileMu      sync.Mutex
-	hdcFileExist   = newFileLinkBoundedCache[bool](hdcFileExistCap)
-	hdcFileMissed  = newFileLinkBoundedCache[time.Time](hdcFileMissedCap)
-	hdcFilePending = map[string]bool{}
-	hdcLinkedMu    sync.Mutex
-	hdcLinked      = map[hdcReplyLinkKey]hdcLinkedText{}
-	hdcLinkedPrev  = map[hdcReplyLinkKey]hdcLinkedText{}
+	hdcFileMu        sync.Mutex
+	hdcFileExist     = newFileLinkBoundedCache[bool](hdcFileExistCap)
+	hdcFileMissed    = newFileLinkBoundedCache[time.Time](hdcFileMissedCap)
+	hdcFilePending   = map[string]bool{}
+	hdcFileNotifyAny = map[string]bool{}
+	hdcLinkedMu      sync.Mutex
+	hdcLinked        = map[hdcReplyLinkKey]hdcLinkedText{}
+	hdcLinkedPrev    = map[hdcReplyLinkKey]hdcLinkedText{}
 
 	// Optional test hooks invoked between render computation and cache write-back.
 	hdcReplyLinkedBeforeStore func()
 
+	fileLinkProbeAfterJobMu sync.RWMutex
+	fileLinkProbeAfterJob   func(fileLinkProbeJob)
+
 	fileLinkStatMu sync.RWMutex
 	fileLinkStat   = os.Stat
 
-	fileLinkProbeOnce sync.Once
-	fileLinkProbeCh   chan fileLinkProbeJob
-	fileLinkProbeGen  atomic.Uint64
+	fileLinkNowMu sync.RWMutex
+	fileLinkNow   = time.Now
+
+	fileLinkProbeOnce     sync.Once
+	fileLinkProbeCh       chan fileLinkProbeJob
+	fileLinkProbeGen      atomic.Uint64
+	fileLinkProbeDropMu   sync.Mutex
+	fileLinkProbeDropped  bool
+	fileLinkProbeInFlight int
 
 	fileLinkRedrawMu     sync.Mutex
 	fileLinkRedrawNextID uint64
@@ -249,6 +259,35 @@ var (
 
 	hdcIsFileDefaultPtr = reflect.ValueOf(hdcIsFileSync).Pointer()
 )
+
+func fileLinkNowCall() time.Time {
+	fileLinkNowMu.RLock()
+	fn := fileLinkNow
+	fileLinkNowMu.RUnlock()
+	return fn()
+}
+
+func fileLinkSince(t time.Time) time.Duration {
+	return fileLinkNowCall().Sub(t)
+}
+
+// fileLinkSetNow replaces the clock used by file-link TTL checks (for
+// deterministic tests) and returns a restore function.
+func fileLinkSetNow(fn func() time.Time) func() {
+	fileLinkNowMu.Lock()
+	old := fileLinkNow
+	if fn != nil {
+		fileLinkNow = fn
+	} else {
+		fileLinkNow = time.Now
+	}
+	fileLinkNowMu.Unlock()
+	return func() {
+		fileLinkNowMu.Lock()
+		fileLinkNow = old
+		fileLinkNowMu.Unlock()
+	}
+}
 
 func fileLinkStatCall(path string) (os.FileInfo, error) {
 	fileLinkStatMu.RLock()
@@ -425,18 +464,45 @@ func fileLinkProbeEnqueue(job fileLinkProbeJob) bool {
 	case fileLinkProbeCh <- job:
 		return true
 	default:
-		return false
 	}
+	fileLinkProbeDropMu.Lock()
+	select {
+	case fileLinkProbeCh <- job:
+		fileLinkProbeDropMu.Unlock()
+		return true
+	default:
+	}
+	if len(fileLinkProbeCh) == 0 && fileLinkProbeInFlight == 0 {
+		fileLinkProbeDropMu.Unlock()
+		select {
+		case fileLinkProbeCh <- job:
+			return true
+		default:
+			fileLinkProbeDropMu.Lock()
+			fileLinkProbeDropped = true
+			fileLinkProbeDropMu.Unlock()
+			return false
+		}
+	}
+	fileLinkProbeDropped = true
+	fileLinkProbeDropMu.Unlock()
+	return false
 }
 
 func fileLinkProbeWorker(ch <-chan fileLinkProbeJob) {
 	for job := range ch {
+		fileLinkProbeDropMu.Lock()
+		fileLinkProbeInFlight++
+		fileLinkProbeDropMu.Unlock()
+
+		discovered := false
 		switch job.kind {
 		case fileLinkProbeFile:
 			fi, err := fileLinkStatCall(job.path)
-			discovered := false
 			hdcFileMu.Lock()
 			delete(hdcFilePending, job.path)
+			wantAny := hdcFileNotifyAny[job.path]
+			delete(hdcFileNotifyAny, job.path)
 			if err == nil && !fi.IsDir() {
 				if !hdcFileExist.has(job.path) {
 					discovered = true
@@ -444,38 +510,50 @@ func fileLinkProbeWorker(ch <-chan fileLinkProbeJob) {
 				hdcFileExist.set(job.path, true)
 				hdcFileMissed.del(job.path)
 			} else {
-				hdcFileMissed.set(job.path, time.Now())
+				if wantAny {
+					discovered = true
+				}
+				hdcFileMissed.set(job.path, fileLinkNowCall())
 			}
 			hdcFileMu.Unlock()
-			if discovered {
-				fileLinkNotifyDiscovered()
-			}
 		case fileLinkProbeDir:
 			fi, err := fileLinkStatCall(job.path)
-			discovered := false
+			now := fileLinkNowCall()
 			fileLinkDirMu.Lock()
 			delete(fileLinkDirPending, job.path)
 			wantAny := fileLinkDirNotifyAny[job.path]
 			delete(fileLinkDirNotifyAny, job.path)
+			syncFileCache := false
 			if err == nil && fi.IsDir() {
 				if !fileLinkDirs.has(job.path) {
 					discovered = true
 				}
 				fileLinkDirs.set(job.path, true)
 				fileLinkDirMissed.del(job.path)
+				syncFileCache = true
 			} else {
-				if wantAny {
+				existed := err == nil && !fi.IsDir()
+				prev, prevHad := fileLinkDirMissed.get(job.path)
+				if wantAny || (prevHad && prev.existed != existed) {
 					discovered = true
 				}
-				fileLinkDirMissed.set(job.path, time.Now())
+				fileLinkDirMissed.set(job.path, fileLinkDirMissEntry{at: now, existed: existed})
+				if !existed {
+					syncFileCache = true
+				}
 			}
 			fileLinkDirMu.Unlock()
-			if discovered {
-				fileLinkNotifyDiscovered()
+			if syncFileCache {
+				hdcFileMu.Lock()
+				if hdcFileExist.has(job.path) {
+					hdcFileExist.del(job.path)
+					hdcFileMissed.set(job.path, now)
+					discovered = true
+				}
+				hdcFileMu.Unlock()
 			}
 		case fileLinkProbeGitRoot:
 			root := fileLinkFindGitRootUncached(job.path)
-			discovered := false
 			fileLinkGitMu.Lock()
 			delete(fileLinkGitPending, job.path)
 			prev, had := fileLinkGitRoots.get(job.path)
@@ -484,9 +562,26 @@ func fileLinkProbeWorker(ch <-chan fileLinkProbeJob) {
 			}
 			fileLinkGitRoots.set(job.path, root)
 			fileLinkGitMu.Unlock()
-			if discovered {
-				fileLinkNotifyDiscovered()
-			}
+		}
+
+		recoverDropped := false
+		fileLinkProbeDropMu.Lock()
+		fileLinkProbeInFlight--
+		if fileLinkProbeDropped && len(ch) == 0 {
+			fileLinkProbeDropped = false
+			recoverDropped = true
+		}
+		fileLinkProbeDropMu.Unlock()
+
+		if discovered || recoverDropped {
+			fileLinkNotifyDiscovered()
+		}
+
+		fileLinkProbeAfterJobMu.RLock()
+		afterFn := fileLinkProbeAfterJob
+		fileLinkProbeAfterJobMu.RUnlock()
+		if afterFn != nil {
+			afterFn(job)
 		}
 	}
 }
@@ -510,7 +605,7 @@ func hdcIsFileSync(path string) bool {
 		hdcFileMu.Unlock()
 		return true
 	}
-	if at, ok := hdcFileMissed.get(path); ok && time.Since(at) < 5*time.Second {
+	if at, ok := hdcFileMissed.get(path); ok && fileLinkSince(at) < 5*time.Second {
 		hdcFileMu.Unlock()
 		return false
 	}
@@ -520,6 +615,8 @@ func hdcIsFileSync(path string) bool {
 
 	discovered := false
 	hdcFileMu.Lock()
+	wantAny := hdcFileNotifyAny[path]
+	delete(hdcFileNotifyAny, path)
 	if err == nil && !fi.IsDir() {
 		if !hdcFileExist.has(path) {
 			discovered = true
@@ -532,31 +629,45 @@ func hdcIsFileSync(path string) bool {
 		}
 		return true
 	}
-	hdcFileMissed.set(path, time.Now())
+	if wantAny {
+		discovered = true
+	}
+	hdcFileMissed.set(path, fileLinkNowCall())
 	hdcFileMu.Unlock()
+	if discovered {
+		fileLinkNotifyDiscovered()
+	}
 	return false
 }
 
-// hdcIsFileCached reports whether path is known to be a file without blocking
-// the caller on disk I/O. On a cache miss or expired negative entry, it
-// enqueues a deduplicated background probe and returns false immediately.
+// hdcIsFileState reports whether path is known to be a regular file, known not
+// to be one, or unknown (cold cache / expired negative entry / probe pending)
+// without blocking on disk I/O. When notifyOnMiss is true and the path is
+// unknown, resolving to non-file/missing also triggers a redraw so multi-dir
+// resolution can advance to lower-priority workspaces.
 // Test overrides of hdcIsFile are preserved synchronously.
-func hdcIsFileCached(path string) bool {
+func hdcIsFileState(path string, notifyOnMiss bool) fileLinkProbeState {
 	if reflect.ValueOf(hdcIsFile).Pointer() != hdcIsFileDefaultPtr {
-		return hdcIsFile(path)
+		if hdcIsFile(path) {
+			return fileLinkStateTrue
+		}
+		return fileLinkStateFalse
 	}
 	hdcFileMu.Lock()
 	if _, ok := hdcFileExist.get(path); ok {
 		hdcFileMu.Unlock()
-		return true
+		return fileLinkStateTrue
 	}
-	if at, ok := hdcFileMissed.get(path); ok && time.Since(at) < 5*time.Second {
+	if at, ok := hdcFileMissed.get(path); ok && fileLinkSince(at) < 5*time.Second {
 		hdcFileMu.Unlock()
-		return false
+		return fileLinkStateFalse
+	}
+	if notifyOnMiss {
+		hdcFileNotifyAny[path] = true
 	}
 	if hdcFilePending[path] {
 		hdcFileMu.Unlock()
-		return false
+		return fileLinkStateUnknown
 	}
 	hdcFilePending[path] = true
 	hdcFileMu.Unlock()
@@ -564,9 +675,20 @@ func hdcIsFileCached(path string) bool {
 	if !fileLinkProbeEnqueue(fileLinkProbeJob{kind: fileLinkProbeFile, path: path}) {
 		hdcFileMu.Lock()
 		delete(hdcFilePending, path)
+		if notifyOnMiss {
+			delete(hdcFileNotifyAny, path)
+		}
 		hdcFileMu.Unlock()
 	}
-	return false
+	return fileLinkStateUnknown
+}
+
+// hdcIsFileCached reports whether path is known to be a file without blocking
+// the caller on disk I/O. On a cache miss or expired negative entry, it
+// enqueues a deduplicated background probe and returns false immediately.
+// Test overrides of hdcIsFile are preserved synchronously.
+func hdcIsFileCached(path string) bool {
+	return hdcIsFileState(path, false) == fileLinkStateTrue
 }
 
 // hdcReplyLinked is hdcLinkFilePaths for a reply as it is shown. The
@@ -609,7 +731,7 @@ func hdcReplyLinkedIn(text string, dirs []string, home string) string {
 		}
 	}
 	hdcLinkedMu.Unlock()
-	if ok && (!e.missed || time.Since(e.at) < 5*time.Second) {
+	if ok && (!e.missed || fileLinkSince(e.at) < 5*time.Second) {
 		return e.out
 	}
 	gen := fileLinkProbeGen.Load()
@@ -623,7 +745,7 @@ func hdcReplyLinkedIn(text string, dirs []string, home string) string {
 			hdcLinkedPrev = hdcLinked
 			hdcLinked = make(map[hdcReplyLinkKey]hdcLinkedText, 64)
 		}
-		hdcLinked[key] = hdcLinkedText{out, missed, time.Now()}
+		hdcLinked[key] = hdcLinkedText{out, missed, fileLinkNowCall()}
 	}
 	hdcLinkedMu.Unlock()
 	return out

@@ -119,7 +119,7 @@ func hdcReplyFiles(text, cwd, home string) []string {
 		}
 	}
 	hdcCardsMu.Unlock()
-	if ok && (len(e.files) > 0 || time.Since(e.at) < 5*time.Second) {
+	if ok && (len(e.files) > 0 || fileLinkSince(e.at) < 5*time.Second) {
 		return e.files
 	}
 	gen := fileLinkProbeGen.Load()
@@ -138,7 +138,7 @@ func hdcReplyFiles(text, cwd, home string) []string {
 			hdcCardsPrev = hdcCardsM
 			hdcCardsM = make(map[hdcReplyFilesKey]hdcCardsE, 64)
 		}
-		hdcCardsM[key] = hdcCardsE{files, time.Now()}
+		hdcCardsM[key] = hdcCardsE{files, fileLinkNowCall()}
 	}
 	hdcCardsMu.Unlock()
 	return files

@@ -125,6 +125,7 @@ func fileLinkResetAllCaches() {
 	hdcFileExist.clear()
 	hdcFileMissed.clear()
 	hdcFilePending = map[string]bool{}
+	hdcFileNotifyAny = map[string]bool{}
 	hdcFileMu.Unlock()
 
 	fileLinkDirMu.Lock()
@@ -138,6 +139,10 @@ func fileLinkResetAllCaches() {
 	fileLinkGitRoots.clear()
 	fileLinkGitPending = map[string]bool{}
 	fileLinkGitMu.Unlock()
+
+	fileLinkProbeDropMu.Lock()
+	fileLinkProbeDropped = false
+	fileLinkProbeDropMu.Unlock()
 
 	hdcResetLinkedCache()
 }
